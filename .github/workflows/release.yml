@@ -33,7 +33,7 @@ jobs:
       run: |
         $inputTag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
         if ($inputTag) {
-          if ($inputTag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+          if (-not ($inputTag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$')) {
             throw "Invalid tag_name input: '$inputTag'. Expected SemVer tag such as v2.5.0."
           }
           $checkoutRef = $inputTag
@@ -62,7 +62,7 @@ jobs:
           $rawVer = (Get-Content "AutoCAD.McpPython\pyproject.toml" | Select-String 'version = "(.*?)"').Matches.Groups[1].Value
           $tag = "v$rawVer"
         }
-        if ($tag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+        if (-not ($tag -cmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$')) {
           throw "Invalid release tag format: '$tag'. Expected SemVer tag such as v2.5.0."
         }
         $version = $tag.TrimStart('v')
