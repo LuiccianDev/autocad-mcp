@@ -24,11 +24,30 @@ jobs:
       actions: write
 
     steps:
+    - name: Validate checkout ref
+      id: validate_ref
+      shell: pwsh
+      env:
+        INPUT_TAG: ${{ github.event.inputs.tag_name }}
+        DEFAULT_REF: ${{ github.ref }}
+      run: |
+        $inputTag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
+        if ($inputTag) {
+          if ($inputTag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid tag_name input: '$inputTag'. Expected SemVer tag such as v2.5.0."
+          }
+          $checkoutRef = $inputTag
+        } else {
+          $checkoutRef = $env:DEFAULT_REF
+        }
+        "ref=$checkoutRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
     - name: Checkout repository
       uses: actions/checkout@v4
       with:
         fetch-depth: 0
-        ref: ${{ github.event.inputs.tag_name || github.ref }}
+        persist-credentials: false
+        ref: ${{ steps.validate_ref.outputs.ref }}
 
     - name: Determine Release Tag and Version
       id: tag_info
