@@ -46,6 +46,7 @@ jobs:
   build-and-test:
     name: Build & Validate Solution
     runs-on: windows-latest
+    timeout-minutes: 20
     permissions:
       contents: read
 

@@ -14,10 +14,15 @@ on:
           - pypi
           - testpypi
 
+concurrency:
+  group: publish-pypi-${{ github.event.inputs.target_env || 'pypi' }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Build, Attest & Publish to PyPI
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: ${{ github.event.inputs.target_env || 'pypi' }}
       url: ${{ (github.event.inputs.target_env == 'testpypi') && 'https://test.pypi.org/p/luiccian-autocad-mcp' || 'https://pypi.org/p/luiccian-autocad-mcp' }}

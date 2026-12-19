@@ -48,6 +48,7 @@ jobs:
   analyze:
     name: Analyze Code Security (${{ matrix.language }})
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       security-events: write
       actions: read
