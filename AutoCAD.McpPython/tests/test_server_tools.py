@@ -314,10 +314,10 @@ async def test_evaluate_lisp_uses_sync_bridge_and_clamps_timeout(monkeypatch):
 
     res = json.loads(await evaluate_lisp("(+ 40 2)", timeout_ms=5))
     assert res["value"] == 42
-    assert posts[0] == ("lisp/eval", {"code": "(+ 40 2)", "timeout_ms": 250}, 30.0)
+    assert posts[0] == ("lisp/eval", {"code": "(+ 40 2)", "timeout_ms": 250}, 0.25)
 
     await execute_lisp("(+ 1 1)", timeout_ms=999999)
-    assert posts[1] == ("lisp/eval", {"code": "(+ 1 1)", "timeout_ms": 300000}, 315.0)
+    assert posts[1] == ("lisp/eval", {"code": "(+ 1 1)", "timeout_ms": 300000}, 300.0)
 
     empty_res = json.loads(await evaluate_lisp("   "))
     assert empty_res["status"] == "error"

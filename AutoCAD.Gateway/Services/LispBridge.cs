@@ -166,8 +166,10 @@ public static class LispBridge
         int clampedTimeout = GatewayProtocol.ClampLispTimeoutMs(timeoutMs);
         // Wrap in (progn ...) with trailing newline so line comments cannot swallow the closing paren.
         string wrappedSource = $"(progn\n{code}\n)";
+        long deadlineTick = Environment.TickCount64 + clampedTimeout;
 
-        bool acquired = await EvaluationGate.WaitAsync(TimeSpan.FromMilliseconds(clampedTimeout), cancellationToken)
+        long remainingGateMs = Math.Max(0L, deadlineTick - Environment.TickCount64);
+        bool acquired = await EvaluationGate.WaitAsync(TimeSpan.FromMilliseconds(remainingGateMs), cancellationToken)
             .ConfigureAwait(false);
         if (!acquired)
         {
@@ -180,13 +182,21 @@ public static class LispBridge
         var pending = new PendingRequest(wrappedSource);
         Requests[token] = pending;
         string documentName = string.Empty;
-        long deadlineTick = Environment.TickCount64 + clampedTimeout;
 
         try
         {
             for (int attempt = 0; ; attempt++)
             {
-                int remainingDispatchMs = Math.Max(250, (int)Math.Min(clampedTimeout, deadlineTick - Environment.TickCount64));
+                long remainingDispatchMs = deadlineTick - Environment.TickCount64;
+                if (remainingDispatchMs <= 0)
+                {
+                    throw new AcadGatewayException(
+                        "lisp_timeout",
+                        $"AutoLISP evaluation did not return within {clampedTimeout} ms.",
+                        "AutoCAD remained busy until the AutoLISP deadline expired.");
+                }
+
+                int dispatchTimeoutMs = (int)Math.Min(clampedTimeout, remainingDispatchMs);
                 try
                 {
                     await MainThread.InvokeAsync(() =>
@@ -198,7 +208,7 @@ public static class LispBridge
 
                         // Safe to prepend ^C^C only after quiescence is verified to clear unsubmitted prompt text.
                         doc.SendStringToExecute("\x03\x03" + BuildDispatchExpression(token), true, false, false);
-                    }, remainingDispatchMs, cancellationToken).ConfigureAwait(false);
+                    }, dispatchTimeoutMs, cancellationToken).ConfigureAwait(false);
                     break;
                 }
                 catch (AcadGatewayException ex) when (
@@ -211,10 +221,15 @@ public static class LispBridge
                 }
             }
 
-            int remainingEvalMs = Math.Max(250, (int)(deadlineTick - Environment.TickCount64));
+            long remainingEvalMs = deadlineTick - Environment.TickCount64;
             object? value;
             try
             {
+                if (remainingEvalMs <= 0)
+                {
+                    throw new TimeoutException();
+                }
+
                 value = await pending.Completion.Task
                     .WaitAsync(TimeSpan.FromMilliseconds(remainingEvalMs), cancellationToken)
                     .ConfigureAwait(false);

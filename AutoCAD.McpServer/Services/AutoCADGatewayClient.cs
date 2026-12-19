@@ -26,6 +26,9 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
     /// <summary>Timeout in milliseconds for heavy batch, document lifecycle, and PDF plotting operations.</summary>
     public const long HeavyOperationTimeoutMs = 60_000L;
 
+    /// <summary>Extra client-side wait headroom in milliseconds above Gateway deadlines so structured timeout responses arrive before clients abort.</summary>
+    public const long ClientHeadroomMs = 10_000L;
+
     private static readonly long DiscoveryCacheTtlTicks = Stopwatch.Frequency * 2L;
     private static readonly object CacheGate = new();
     private static string _cachedEnvKey = string.Empty;
@@ -59,16 +62,16 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
     {
         if (explicitTimeoutMs.HasValue)
         {
-            return Math.Max(DefaultWriteTimeoutMs, (long)explicitTimeoutMs.Value + 10_000L);
+            return Math.Max(DefaultWriteTimeoutMs + ClientHeadroomMs, (long)explicitTimeoutMs.Value + ClientHeadroomMs);
         }
 
         string ep = (endpoint ?? string.Empty).Trim('/').Split('?', 2)[0].ToLowerInvariant();
         if (ep is "batch" or "plotting/layout" or "plotting/page-setup" or "plotting/title-block" or "plotting/pdf" or "documents/open" or "documents/new" or "documents/save" or "documents/purge-audit" or "lisp/load")
         {
-            return HeavyOperationTimeoutMs;
+            return HeavyOperationTimeoutMs + ClientHeadroomMs;
         }
 
-        return method == HttpMethod.Get ? FastReadTimeoutMs : DefaultWriteTimeoutMs;
+        return method == HttpMethod.Get ? FastReadTimeoutMs : DefaultWriteTimeoutMs + ClientHeadroomMs;
     }
 
     /// <summary>

@@ -653,21 +653,29 @@ internal static class ToolModeTests
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Get, "_ping"),
             "GET _ping uses fast read timeout");
         AssertEqual(
-            AutoCADGatewayClient.DefaultWriteTimeoutMs,
+            AutoCADGatewayClient.DefaultWriteTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "entities/create"),
-            "standard POST uses default write timeout");
+            "standard POST uses default write timeout plus client headroom");
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "batch"),
-            "batch POST uses heavy operation timeout");
+            "batch POST uses heavy operation timeout plus client headroom");
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "plotting/pdf"),
-            "plotting/pdf POST uses heavy operation timeout");
+            "plotting/pdf POST uses heavy operation timeout plus client headroom");
         AssertEqual(
             45_000L,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "batch", 35_000),
-            "explicit timeout extends wait budget");
+            "explicit timeout extends wait budget by client headroom");
+        AssertEqual(
+            70_000L,
+            AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "plotting/pdf", 60_000),
+            "explicit 60s timeout adds 10s client headroom");
+        AssertEqual(
+            40_000L,
+            AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "lisp/eval", 15_000),
+            "short explicit timeout respects 40s floor");
 
         var draftingTools = new DraftingTools(mockGateway);
         using (var doc = JsonDocument.Parse(await draftingTools.CreateDimension("aligned", 0, 0, 10, 0, textHeight: 0)))
@@ -773,13 +781,13 @@ internal static class ToolModeTests
         AssertTrue(mockGateway.Calls[^1].Body.Contains("\"space\":\"paper\"", StringComparison.Ordinal), "InsertRasterImage infers paper space when layoutName is supplied without explicit space");
 
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "documents/save"),
-            "documents/save uses heavy operation timeout");
+            "documents/save uses heavy operation timeout plus client headroom");
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "lisp/load"),
-            "lisp/load uses heavy operation timeout");
+            "lisp/load uses heavy operation timeout plus client headroom");
     }
 
     private static string ResolveMcpServerDllPath()

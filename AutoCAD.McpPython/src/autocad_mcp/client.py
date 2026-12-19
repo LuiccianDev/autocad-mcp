@@ -220,7 +220,9 @@ class AutoCADGatewayClient:
     FAST_READ_TIMEOUT = 10.0
     DEFAULT_WRITE_TIMEOUT = 30.0
     HEAVY_OPERATION_TIMEOUT = 60.0
+    CLIENT_HEADROOM_SEC = 10.0
     DISCOVERY_CACHE_TTL_SEC = 2.0
+    _TIMEOUT_SENTINEL_PREFIX = "__timeout__:"
 
     _HEAVY_ENDPOINTS = frozenset(
         {
@@ -312,14 +314,17 @@ class AutoCADGatewayClient:
     ) -> float:
         """Return tiered timeout based on explicit override or operation category."""
         if explicit_timeout is not None:
-            return float(explicit_timeout)
+            return max(
+                self.DEFAULT_WRITE_TIMEOUT + self.CLIENT_HEADROOM_SEC,
+                float(explicit_timeout) + self.CLIENT_HEADROOM_SEC,
+            )
 
         ep = endpoint.strip("/").lower().split("?", 1)[0]
         if ep in self._HEAVY_ENDPOINTS:
-            return max(self.timeout, self.HEAVY_OPERATION_TIMEOUT)
+            return max(self.timeout, self.HEAVY_OPERATION_TIMEOUT) + self.CLIENT_HEADROOM_SEC
         if method.upper() == "GET":
             return min(self.timeout, self.FAST_READ_TIMEOUT)
-        return self.timeout
+        return max(self.timeout, self.DEFAULT_WRITE_TIMEOUT) + self.CLIENT_HEADROOM_SEC
 
     def _explicit_url_and_port(self) -> tuple[str | None, int | None]:
         if self._arg_base_url:
@@ -427,7 +432,12 @@ class AutoCADGatewayClient:
             except httpx.TimeoutException:
                 if not is_post:
                     self.invalidate_discovery_cache()
-                return False, None, f"Gateway request timed out after {effective_timeout:g}s.", base_url
+                return (
+                    False,
+                    None,
+                    f"{self._TIMEOUT_SENTINEL_PREFIX}Gateway request timed out after {effective_timeout:g}s.",
+                    base_url,
+                )
             except httpx.HTTPError as ex:
                 return False, None, str(ex) or type(ex).__name__, base_url
 
@@ -477,6 +487,11 @@ class AutoCADGatewayClient:
                     f"Could not connect to AutoCAD Gateway at {base_url}. Ensure AutoCAD is open and AI_START_SERVER has been started.",
                     hint="Start AutoCAD and run AI_START_SERVER, then retry ping_gateway.",
                 )
+            if text.startswith(self._TIMEOUT_SENTINEL_PREFIX):
+                return self._error_envelope(
+                    "timeout",
+                    text[len(self._TIMEOUT_SENTINEL_PREFIX) :],
+                )
             return self._error_envelope("gateway_error", f"Gateway communication error: {text}")
 
         return self._normalize_response(endpoint, status_code, text)
@@ -490,6 +505,11 @@ class AutoCADGatewayClient:
                     "gateway_unreachable",
                     f"Connection failed to AutoCAD Gateway at {base_url}. Ensure AutoCAD is open and AI_START_SERVER is active.",
                     hint="Start AutoCAD and run AI_START_SERVER, then retry.",
+                )
+            if text.startswith(self._TIMEOUT_SENTINEL_PREFIX):
+                return self._error_envelope(
+                    "timeout",
+                    text[len(self._TIMEOUT_SENTINEL_PREFIX) :],
                 )
             return self._error_envelope("gateway_error", f"Error executing AutoCAD command: {text}")
 
@@ -528,6 +548,11 @@ class AutoCADGatewayClient:
                     "gateway_unreachable",
                     f"Could not connect to AutoCAD Gateway at {base_url}.",
                     hint="Start AutoCAD and run AI_START_SERVER, then retry.",
+                )
+            if text.startswith(self._TIMEOUT_SENTINEL_PREFIX):
+                return self._error_envelope(
+                    "timeout",
+                    text[len(self._TIMEOUT_SENTINEL_PREFIX) :],
                 )
             return self._error_envelope("gateway_error", f"Request to {endpoint} failed: {text}")
 
