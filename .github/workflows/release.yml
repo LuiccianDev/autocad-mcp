@@ -86,17 +86,19 @@ jobs:
     - name: Setup uv (Python Tooling)
       uses: astral-sh/setup-uv@v5
 
-    - name: Restore and Build .NET Solution
+    - name: Restore NuGet dependencies
+      run: dotnet restore AutoCAD_Integration.slnx
+
+    - name: Build solution (Release configuration)
       env:
         RELEASE_VERSION: ${{ steps.tag_info.outputs.version }}
-      run: |
-        dotnet restore AutoCAD_Integration.slnx
-        dotnet build AutoCAD_Integration.slnx -c Release --no-restore "/p:Version=$env:RELEASE_VERSION"
+      run: dotnet build AutoCAD_Integration.slnx -c Release --no-restore "/p:Version=$env:RELEASE_VERSION"
 
-    - name: Run Gateway Contract & MCP Tests
-      run: |
-        dotnet run --project AutoCAD.Gateway.Tests -c Release --no-build
-        uv run --directory AutoCAD.McpPython --frozen --all-extras pytest
+    - name: Run Gateway contract & wire tests
+      run: dotnet run --project AutoCAD.Gateway.Tests -c Release --no-build
+
+    - name: Run Python test suite (pytest)
+      run: uv run --directory AutoCAD.McpPython --frozen --all-extras pytest
 
     - name: Package AutoCAD Gateway (.zip)
       run: |
