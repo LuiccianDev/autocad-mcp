@@ -447,12 +447,19 @@ class AutoCADGatewayClient:
             err["hint"] = hint
         return json.dumps({"status": "error", "ok": False, "message": message, "error": err})
 
+    @staticmethod
+    def _is_error_envelope(payload: dict[str, Any]) -> bool:
+        if payload.get("ok") is False:
+            return True
+        status_val = payload.get("status")
+        return isinstance(status_val, str) and status_val.lower() in ("error", "partial_error")
+
     def _normalize_response(self, endpoint: str, status_code: int | None, text: str) -> str:
         if status_code is not None and status_code >= 400:
-            if text:
+            if text and text.strip():
                 try:
                     parsed = json.loads(text)
-                    if isinstance(parsed, dict):
+                    if isinstance(parsed, dict) and self._is_error_envelope(parsed):
                         return text
                 except json.JSONDecodeError:
                     pass
@@ -460,10 +467,10 @@ class AutoCADGatewayClient:
             return self._error_envelope(
                 "http_error",
                 f"Gateway error ({status_code}) on {endpoint}.",
-                detail=clipped or f"status={status_code}",
+                detail=clipped if clipped.strip() else f"status={status_code}",
             )
 
-        if text:
+        if text and text.strip():
             return text
         return self._error_envelope("http_error", f"Gateway returned HTTP {status_code}.", detail=f"status={status_code}")
 
@@ -494,23 +501,34 @@ class AutoCADGatewayClient:
             return self._error_envelope("gateway_error", f"Error executing AutoCAD command: {text}")
 
         if status_code is not None and 200 <= status_code < 300:
-            if text:
-                try:
-                    parsed = json.loads(text)
-                    if isinstance(parsed, dict):
-                        status_val = parsed.get("status")
-                        is_err = parsed.get("ok") is False or (
-                            isinstance(status_val, str) and status_val.lower() == "error"
-                        )
-                        if is_err:
-                            return text
-                        parsed.setdefault("status", "success")
-                        parsed.setdefault("ok", True)
-                        parsed["message"] = "Success: Command enqueued in AutoCAD."
-                        return json.dumps(parsed)
-                except json.JSONDecodeError:
-                    pass
-            return json.dumps({"status": "success", "ok": True, "message": "Success: Command enqueued in AutoCAD."})
+            if not text or not text.strip():
+                return self._error_envelope(
+                    "http_error",
+                    f"Gateway returned HTTP {status_code}.",
+                    detail=f"status={status_code}",
+                )
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                clipped = text if len(text) <= 4096 else text[:4096]
+                return self._error_envelope(
+                    "gateway_error",
+                    "Gateway returned a malformed JSON response on execute.",
+                    detail=clipped,
+                )
+            if not isinstance(parsed, dict):
+                clipped = text if len(text) <= 4096 else text[:4096]
+                return self._error_envelope(
+                    "gateway_error",
+                    "Gateway returned a non-object JSON response on execute.",
+                    detail=clipped,
+                )
+            if self._is_error_envelope(parsed):
+                return text
+            parsed.setdefault("status", "success")
+            parsed.setdefault("ok", True)
+            parsed["message"] = "Success: Command enqueued in AutoCAD."
+            return json.dumps(parsed)
 
         return self._normalize_response("execute", status_code, text)
 

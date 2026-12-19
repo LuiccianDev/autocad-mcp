@@ -262,7 +262,7 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                 string body = await response.Content.ReadAsStringAsync(timeoutCts.Token);
                 if (!string.IsNullOrWhiteSpace(body))
                 {
-                    if (!response.IsSuccessStatusCode && !IsValidJsonObject(body))
+                    if (!response.IsSuccessStatusCode && !IsErrorEnvelopeJson(body))
                     {
                         string detail = body.Length <= 4096 ? body : body[..4096];
                         return ErrorEnvelope(
@@ -310,12 +310,26 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         return ErrorEnvelope("gateway_unreachable", $"Failed to connect to AutoCAD Gateway at {lastUri}.");
     }
 
-    private static bool IsValidJsonObject(string raw)
+    private static bool IsErrorEnvelopeJson(string raw)
     {
         try
         {
             using var doc = JsonDocument.Parse(raw);
-            return doc.RootElement.ValueKind == JsonValueKind.Object;
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            JsonElement root = doc.RootElement;
+            if (root.TryGetProperty("ok", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.False)
+            {
+                return true;
+            }
+
+            return root.TryGetProperty("status", out JsonElement statusEl) &&
+                   statusEl.ValueKind == JsonValueKind.String &&
+                   (string.Equals(statusEl.GetString(), "error", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(statusEl.GetString(), "partial_error", StringComparison.OrdinalIgnoreCase));
         }
         catch (JsonException)
         {

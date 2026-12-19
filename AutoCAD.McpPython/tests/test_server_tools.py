@@ -330,9 +330,12 @@ async def test_evaluate_lisp_uses_sync_bridge_and_clamps_timeout(monkeypatch):
 @pytest.mark.asyncio
 async def test_phase3_native_payloads_and_security_guards(monkeypatch):
     from autocad_mcp.server import (
+        activate_document,
+        close_document,
         draw_batch_geometry,
         draw_line,
         get_system_variable,
+        new_drawing,
         open_drawing,
         query_entities,
         set_system_variable,
@@ -364,12 +367,43 @@ async def test_phase3_native_payloads_and_security_guards(monkeypatch):
 
     blocked_get = json.loads(await get_system_variable("TRUSTEDPATHS"))
     assert blocked_get["status"] == "error"
+    assert blocked_get["error"]["code"] == "forbidden"
+
+    blocked_get_prefixed = json.loads(await get_system_variable("_trustedpaths"))
+    assert blocked_get_prefixed["status"] == "error"
+    assert blocked_get_prefixed["error"]["code"] == "forbidden"
 
     blocked_set = json.loads(await set_system_variable("secureload", 0))
     assert blocked_set["status"] == "error"
+    assert blocked_set["error"]["code"] == "forbidden"
+
+    blocked_set_prefixed = json.loads(await set_system_variable(".SECURELOAD", 0))
+    assert blocked_set_prefixed["status"] == "error"
+    assert blocked_set_prefixed["error"]["code"] == "forbidden"
+
+    bad_template = json.loads(await new_drawing(r"C:\templates\wrong.dwg"))
+    assert bad_template["status"] == "error"
+    assert bad_template["error"]["code"] == "invalid_path"
 
     bad_path = json.loads(await open_drawing(r"C:\drawings\..\secret.dwg"))
     assert bad_path["status"] == "error"
+    assert bad_path["error"]["code"] == "invalid_path"
+
+    bad_close_save_as = json.loads(await close_document(save_as="/tmp/out.dwg"))
+    assert bad_close_save_as["status"] == "error"
+    assert bad_close_save_as["error"]["code"] == "invalid_path"
+
+    empty_doc = json.loads(await activate_document("   "))
+    assert empty_doc["status"] == "error"
+    assert empty_doc["error"]["code"] == "bad_argument"
+
+    empty_get_name = json.loads(await get_system_variable(" "))
+    assert empty_get_name["status"] == "error"
+    assert empty_get_name["error"]["code"] == "bad_argument"
+
+    empty_set_name = json.loads(await set_system_variable("", 1))
+    assert empty_set_name["status"] == "error"
+    assert empty_set_name["error"]["code"] == "bad_argument"
 
     from autocad_mcp.policy import is_valid_entity_handle, parse_string_list
     from autocad_mcp.server import export_pdf, load_lisp_file, set_system_variable, transform_entities
@@ -386,6 +420,7 @@ async def test_phase3_native_payloads_and_security_guards(monkeypatch):
 
     nan_sysvar = json.loads(await set_system_variable("DIMSCALE", float("nan")))
     assert nan_sysvar["status"] == "error"
+    assert nan_sysvar["error"]["code"] == "bad_argument"
 
     bad_mirror = json.loads(await transform_entities("1A", "mirror", p2_x=10.0, p2_y=0.0))
     assert bad_mirror["status"] == "error"
