@@ -56,6 +56,22 @@ public static class BlockService
             throw new AcadGatewayException("bad_argument", $"'operations' must be an array of 1..{SecurityPolicy.MaxBatchOperations} objects.");
         }
 
+        if (root.TryGetProperty("attributes", out JsonElement preAttrsEl) && preAttrsEl.ValueKind != JsonValueKind.Null)
+        {
+            if (preAttrsEl.ValueKind != JsonValueKind.Array)
+            {
+                throw new AcadGatewayException("bad_argument", "'attributes' must be an array of attribute definition objects.");
+            }
+
+            int attrCount = preAttrsEl.GetArrayLength();
+            if (attrCount > SecurityPolicy.MaxBlockAttributes)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"'attributes' cannot exceed {SecurityPolicy.MaxBlockAttributes} definitions (got {attrCount}).");
+            }
+        }
+
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
@@ -450,20 +466,34 @@ public static class BlockService
                         {
                             if (ctx.Tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef && !attRef.Invisible)
                             {
+                                if ((long)createdHandles.Count + attrTexts.Count + 1 > SecurityPolicy.MaxExplodedEntities)
+                                {
+                                    throw new AcadGatewayException(
+                                        "bad_argument",
+                                        $"Explode operation exceeded cumulative limit of {SecurityPolicy.MaxExplodedEntities} entities.");
+                                }
+
                                 attrTexts.Add(ConvertAttributeToText(ctx.Db, attRef));
                             }
                         }
                     }
 
                     ent.Explode(pieces);
-                    if (pieces.Count == 0 && attrTexts.Count == 0)
-                    {
-                        throw new AcadGatewayException("bad_argument", $"Entity '{ent.Handle}' ({ent.GetRXClass().DxfName}) produced no exploded geometry.");
-                    }
-
                     var addedSet = new HashSet<DBObject>();
                     try
                     {
+                        if (pieces.Count == 0 && attrTexts.Count == 0)
+                        {
+                            throw new AcadGatewayException("bad_argument", $"Entity '{ent.Handle}' ({ent.GetRXClass().DxfName}) produced no exploded geometry.");
+                        }
+
+                        if ((long)createdHandles.Count + pieces.Count + attrTexts.Count > SecurityPolicy.MaxExplodedEntities)
+                        {
+                            throw new AcadGatewayException(
+                                "bad_argument",
+                                $"Explode operation exceeded cumulative limit of {SecurityPolicy.MaxExplodedEntities} entities.");
+                        }
+
                         foreach (DBObject obj in pieces)
                         {
                             if (obj is AttributeDefinition)
@@ -558,6 +588,14 @@ public static class BlockService
         if (attrsEl.ValueKind != JsonValueKind.Array)
         {
             throw new AcadGatewayException("bad_argument", "'attributes' must be an array of attribute definition objects.");
+        }
+
+        int attrCount = attrsEl.GetArrayLength();
+        if (attrCount > SecurityPolicy.MaxBlockAttributes)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"'attributes' cannot exceed {SecurityPolicy.MaxBlockAttributes} definitions (got {attrCount}).");
         }
 
         foreach (JsonElement item in attrsEl.EnumerateArray())

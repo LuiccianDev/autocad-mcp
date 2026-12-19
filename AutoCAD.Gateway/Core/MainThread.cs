@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoCAD.Gateway.Contracts;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace AutoCAD.Gateway.Core;
@@ -266,6 +267,13 @@ public static class MainThread
             if (_stopped)
             {
                 throw new AcadGatewayException("gateway_stopped", stoppedMessage);
+            }
+
+            if (Queue.Count >= SecurityPolicy.MaxMainThreadQueueDepth)
+            {
+                throw new AcadGatewayException(
+                    "queue_full",
+                    $"AutoCAD Gateway main-thread queue is full (limit: {SecurityPolicy.MaxMainThreadQueueDepth}). Retry after pending operations complete.");
             }
 
             if (!_hooked)

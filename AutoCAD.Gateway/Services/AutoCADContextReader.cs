@@ -43,6 +43,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId objId in btr)
             {
                 if (objId.IsNull || objId.IsErased)
@@ -50,6 +52,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
                 if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent)
                 {
                     string type = ent.GetType().Name;
@@ -62,6 +71,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = entityCounts,
+                truncated,
+                limit = SecurityPolicy.MaxContextEntitiesScan,
             }, GatewayProtocol.WireJsonOptions);
         });
 
@@ -90,6 +101,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         {
             var list = new List<LayerInfo>();
             var lt = (LayerTable)ctx.Tr.GetObject(ctx.Db.LayerTableId, OpenMode.ForRead);
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId id in lt)
             {
                 if (id.IsNull || id.IsErased)
@@ -97,6 +110,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (list.Count >= SecurityPolicy.MaxContextLayers || scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
                 if (ctx.Tr.GetObject(id, OpenMode.ForRead, false) is LayerTableRecord ltr)
                 {
                     string ltName = "Continuous";
@@ -126,6 +146,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = list,
+                truncated,
+                limit = SecurityPolicy.MaxContextLayers,
             }, GatewayProtocol.WireJsonOptions);
         });
 
@@ -161,6 +183,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId objId in btr)
             {
                 if (objId.IsNull || objId.IsErased)
@@ -168,6 +192,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (list.Count >= SecurityPolicy.MaxContextTexts || scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
                 DBObject ent = ctx.Tr.GetObject(objId, OpenMode.ForRead, false);
                 if (ent is DBText dbText)
                 {
@@ -198,6 +229,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = list,
+                truncated,
+                limit = SecurityPolicy.MaxContextTexts,
             }, GatewayProtocol.WireJsonOptions);
         });
 
@@ -207,6 +240,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         {
             var list = new List<string>();
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId objId in bt)
             {
                 if (objId.IsNull || objId.IsErased)
@@ -214,6 +249,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (list.Count >= SecurityPolicy.MaxContextBlocks || scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
                 if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is BlockTableRecord btr &&
                     !btr.IsAnonymous &&
                     !btr.IsLayout)
@@ -227,6 +269,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = list,
+                truncated,
+                limit = SecurityPolicy.MaxContextBlocks,
             }, GatewayProtocol.WireJsonOptions);
         });
 

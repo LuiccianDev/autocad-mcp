@@ -28,6 +28,7 @@ internal static class Program
         Run("CommandLineState classifies idle, active prompt, dialog bit, and timeout", TestCommandLineState);
         Run("LispSyntax and GatewayProtocol validate delimiters, NUL bytes, timeouts, and error status mapping", TestLispSyntaxAndProtocol);
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
+        Run("SecurityPolicy enforces queue, payload, geometry, hatch, and context scan budgets", TestGatewayBudgets);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
@@ -396,6 +397,7 @@ internal static class Program
         AssertEqual(409, GatewayProtocol.MapErrorCodeToHttpStatus("ambiguous_document"), "ambiguous_document maps to 409");
         AssertEqual(409, GatewayProtocol.MapErrorCodeToHttpStatus("already_exists"), "already_exists maps to 409");
         AssertEqual(503, GatewayProtocol.MapErrorCodeToHttpStatus("gateway_stopped"), "gateway_stopped maps to 503");
+        AssertEqual(503, GatewayProtocol.MapErrorCodeToHttpStatus("queue_full"), "queue_full maps to 503");
         AssertEqual(504, GatewayProtocol.MapErrorCodeToHttpStatus("lisp_timeout"), "lisp_timeout maps to 504");
     }
 
@@ -428,6 +430,41 @@ internal static class Program
         AssertEqual(500, SecurityPolicy.MaxProfileSamples, "Profile sample cap enforced at 500");
         AssertEqual(200, SecurityPolicy.MaxCrossSectionSamples, "Cross-section sample cap enforced at 200");
         AssertEqual(8 * 1024 * 1024, SecurityPolicy.MaxScreenshotInlineBytes, "Inline screenshot cap enforced at 8 MiB");
+    }
+
+    private static void TestGatewayBudgets()
+    {
+        AssertEqual(256, SecurityPolicy.MaxMainThreadQueueDepth, "MainThread queue depth cap");
+        AssertEqual(64, SecurityPolicy.MaxCommandQueueDepth, "Command dispatcher queue depth cap");
+        AssertEqual(64 * 1024, SecurityPolicy.MaxExecuteCommandLength, "Execute command length cap");
+        AssertEqual(256, SecurityPolicy.MaxBlockAttributes, "Block attribute definition cap");
+        AssertEqual(5_000, SecurityPolicy.MaxExplodedEntities, "Exploded entities cumulative cap");
+        AssertEqual(1e-4, SecurityPolicy.MinHatchScale, "Minimum non-SOLID hatch scale");
+        AssertEqual(10_000.0, SecurityPolicy.MaxHatchExtentToScaleRatio, "Maximum hatch extent-to-scale ratio");
+        AssertEqual(50_000, SecurityPolicy.MaxContextEntitiesScan, "Context entities scan cap");
+        AssertEqual(2_000, SecurityPolicy.MaxContextLayers, "Context layers cap");
+        AssertEqual(2_000, SecurityPolicy.MaxContextTexts, "Context texts cap");
+        AssertEqual(2_000, SecurityPolicy.MaxContextBlocks, "Context blocks cap");
+
+        AssertEqual(503, GatewayProtocol.MapErrorCodeToHttpStatus("queue_full"), "queue_full maps to HTTP 503");
+
+        AssertTrue(SecurityPolicy.IsSafeHatchScale("ANSI31", 1.0, 100.0, 50.0, out string? okErr) && okErr is null, "Normal ANSI31 hatch accepted");
+        AssertTrue(SecurityPolicy.IsSafeHatchScale("ANSI31", 0.01, 100.0, 100.0, out _), "Boundary ratio 10000 accepted");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", 0.005, 100.0, 100.0, out string? denseErr) && denseErr is not null, "Excessive density ratio rejected");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", 1e-9, 10.0, 10.0, out string? tinyErr) && tinyErr is not null, "Tiny scale below MinHatchScale rejected");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", 0.0, 10.0, 10.0, out _), "Zero scale rejected");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", -1.0, 10.0, 10.0, out _), "Negative scale rejected");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", double.NaN, 10.0, 10.0, out _), "NaN scale rejected");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", double.PositiveInfinity, 10.0, 10.0, out _), "Infinity scale rejected");
+
+        AssertTrue(SecurityPolicy.IsSafeHatchScale("SOLID", 1e-9, 1_000_000.0, 1_000_000.0, out string? solidErr) && solidErr is null, "SOLID skips minimum scale and density checks");
+        AssertTrue(SecurityPolicy.IsSafeHatchScale(" solid ", 1e-9, 1_000_000.0, 1_000_000.0, out _), "Trimmed lowercase SOLID skips density checks");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("SOLID", 0.0, 10.0, 10.0, out _), "SOLID still rejects non-positive scale");
+
+        AssertTrue(SecurityPolicy.IsSafeHatchScale("ANSI31", 1.0, 0.0, 0.0, out string? zeroExtErr) && zeroExtErr is null, "Zero-extent degenerate boundary guarded safely");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", 1e-9, 0.0, 0.0, out _), "Zero-extent boundary still enforces MinHatchScale");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", 1.0, -5.0, 10.0, out _), "Negative extent width rejected");
+        AssertTrue(!SecurityPolicy.IsSafeHatchScale("ANSI31", 1.0, double.NaN, 10.0, out _), "NaN extent rejected");
     }
 
     private static void TestGatewayToolCatalog()

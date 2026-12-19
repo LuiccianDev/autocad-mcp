@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
+using AutoCAD.Gateway.Contracts;
 
 namespace AutoCAD.Gateway.Core;
 
@@ -12,6 +14,7 @@ public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
     private readonly record struct QueuedCommand(Document? ExpectedDocument, string Command);
 
     private readonly ConcurrentQueue<QueuedCommand> _commandQueue = new();
+    private readonly Lock _enqueueLock = new();
     private readonly EventHandler _idleHandler;
 
     /// <summary>
@@ -34,7 +37,18 @@ public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
     {
         if (string.IsNullOrWhiteSpace(command)) return;
 
-        _commandQueue.Enqueue(new QueuedCommand(expectedDocument, command));
+        lock (_enqueueLock)
+        {
+            if (_commandQueue.Count >= SecurityPolicy.MaxCommandQueueDepth)
+            {
+                throw new AcadGatewayException(
+                    "queue_full",
+                    $"AutoCAD command queue is full (limit: {SecurityPolicy.MaxCommandQueueDepth}). Retry after pending commands complete.");
+            }
+
+            _commandQueue.Enqueue(new QueuedCommand(expectedDocument, command));
+        }
+
         Autodesk.AutoCAD.ApplicationServices.Application.Idle += _idleHandler;
         MainThread.WakeMainWindowLoop();
     }

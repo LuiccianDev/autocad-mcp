@@ -104,6 +104,18 @@ public static class EntityService
                 $"'operations' must contain between 1 and {SecurityPolicy.MaxBatchOperations} items (got {count}).");
         }
 
+        long cumulativeVertices = 0;
+        foreach (JsonElement opSpec in opsEl.EnumerateArray())
+        {
+            cumulativeVertices += CountOperationVertices(opSpec);
+            if (cumulativeVertices > SecurityPolicy.MaxGeometryVertices)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"Batch operations exceeded cumulative vertex budget of {SecurityPolicy.MaxGeometryVertices} vertices.");
+            }
+        }
+
         bool rollbackOnError = DatabaseHelpers.GetBoolOpt(root, "rollback_on_error") ?? true;
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
@@ -268,5 +280,30 @@ public static class EntityService
                 return new { op = "create", type = rawOp, handle = h };
             }
         }
+    }
+
+    private static int CountOperationVertices(JsonElement opSpec)
+    {
+        if (opSpec.ValueKind != JsonValueKind.Object)
+        {
+            return 0;
+        }
+
+        if (opSpec.TryGetProperty("points", out JsonElement ptsEl) && ptsEl.ValueKind == JsonValueKind.Array)
+        {
+            return ptsEl.GetArrayLength();
+        }
+
+        string rawType = (DatabaseHelpers.GetStringOpt(opSpec, "type")
+            ?? DatabaseHelpers.GetStringOpt(opSpec, "op")
+            ?? DatabaseHelpers.GetStringOpt(opSpec, "operation")
+            ?? string.Empty).Trim().ToLowerInvariant();
+
+        return rawType switch
+        {
+            "rectangle" or "rect" => 4,
+            "line" => 2,
+            _ => 0,
+        };
     }
 }
