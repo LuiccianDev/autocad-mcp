@@ -19,7 +19,8 @@ internal static class EntityBuilder
         JsonElement spec,
         string? explicitType,
         string fallbackLayer = "0",
-        BlockTableRecord? targetSpace = null)
+        BlockTableRecord? targetSpace = null,
+        TransactionTableCache? cache = null)
     {
         string entityType = (explicitType ?? string.Empty).Trim().ToLowerInvariant();
         if (entityType.Length == 0)
@@ -27,29 +28,56 @@ internal static class EntityBuilder
             throw new AcadGatewayException("bad_argument", "Entity 'type' is required.");
         }
 
-        BlockTableRecord space = targetSpace ?? DatabaseHelpers.OpenSpace(db, tr, DatabaseHelpers.GetStringOpt(spec, "space"), OpenMode.ForWrite);
-        Entity created = BuildEntity(db, tr, spec, entityType);
+        cache ??= new TransactionTableCache(db, tr);
+        BlockTableRecord space = targetSpace ?? DatabaseHelpers.OpenSpace(db, tr, DatabaseHelpers.GetStringOpt(spec, "space"), OpenMode.ForWrite, cache);
+        Entity created = BuildEntity(db, tr, spec, entityType, cache);
         bool added = false;
 
         try
         {
-            created.SetDatabaseDefaults(db);
+            EntityPropertyPatch propPatch = DatabaseHelpers.ValidateEntityProperties(db, tr, spec, cache);
 
-            string? explicitLayer = DatabaseHelpers.GetStringOpt(spec, "layer");
-            if (string.IsNullOrWhiteSpace(explicitLayer) && !string.Equals(fallbackLayer.Trim(), "0", StringComparison.OrdinalIgnoreCase))
+            string? fallbackLayerToApply = null;
+            string trimmedFallback = fallbackLayer.Trim();
+            if (propPatch.Layer is null && !string.Equals(trimmedFallback, "0", StringComparison.OrdinalIgnoreCase))
             {
-                DatabaseHelpers.EnsureLayer(db, tr, fallbackLayer);
-                created.Layer = fallbackLayer.Trim();
+                if (!SecurityPolicy.IsValidSymbolName(trimmedFallback))
+                {
+                    throw new AcadGatewayException("bad_argument", $"Invalid AutoCAD layer name '{fallbackLayer}'.");
+                }
+
+                fallbackLayerToApply = trimmedFallback;
             }
 
-            DatabaseHelpers.ValidateAndApplyEntityProperties(created, db, tr, spec);
+            BlockTableRecord? blockDef = null;
+            Dictionary<string, string>? attrOverrides = null;
+            if (created is BlockReference blockRefPrecheck)
+            {
+                blockDef = (BlockTableRecord)tr.GetObject(blockRefPrecheck.BlockTableRecord, OpenMode.ForRead);
+                if (blockDef.HasAttributeDefinitions &&
+                    spec.TryGetProperty("attributes", out JsonElement attrsEl) &&
+                    attrsEl.ValueKind != JsonValueKind.Null)
+                {
+                    attrOverrides = DatabaseHelpers.ReadStringDictionary(attrsEl, "attributes");
+                }
+            }
+
+            created.SetDatabaseDefaults(db);
+
+            if (fallbackLayerToApply is not null)
+            {
+                DatabaseHelpers.EnsureLayer(db, tr, fallbackLayerToApply, cache);
+                created.Layer = fallbackLayerToApply;
+            }
+
+            DatabaseHelpers.ApplyEntityProperties(created, db, tr, propPatch, cache);
 
             ObjectId id = DatabaseHelpers.AppendEntity(space, tr, created);
             added = true;
 
-            if (created is BlockReference blockRef)
+            if (created is BlockReference blockRef && blockDef is not null && blockDef.HasAttributeDefinitions)
             {
-                AppendBlockAttributesIfAny(tr, blockRef, spec);
+                AppendBlockAttributes(tr, blockRef, blockDef, attrOverrides);
             }
 
             return id.Handle.ToString();
@@ -63,7 +91,7 @@ internal static class EntityBuilder
         }
     }
 
-    private static Entity BuildEntity(Database db, Transaction tr, JsonElement spec, string entityType)
+    private static Entity BuildEntity(Database db, Transaction tr, JsonElement spec, string entityType, TransactionTableCache? cache)
     {
         return entityType switch
         {
@@ -74,7 +102,7 @@ internal static class EntityBuilder
             "arc" => BuildArc(spec),
             "text" or "dbtext" => BuildDbText(spec),
             "mtext" => BuildMText(spec),
-            "block" or "block_ref" or "insert" => BuildBlockReference(db, tr, spec),
+            "block" or "block_ref" or "insert" => BuildBlockReference(db, tr, spec, cache),
             _ => throw new AcadGatewayException("bad_argument", $"Unsupported entity type '{entityType}'."),
         };
     }
@@ -225,13 +253,15 @@ internal static class EntityBuilder
         };
     }
 
-    private static BlockReference BuildBlockReference(Database db, Transaction tr, JsonElement spec)
+    private static BlockReference BuildBlockReference(Database db, Transaction tr, JsonElement spec, TransactionTableCache? cache)
     {
         string? rawBlockName = DatabaseHelpers.GetStringOpt(spec, "block_name");
         string blockName = !string.IsNullOrWhiteSpace(rawBlockName)
             ? rawBlockName.Trim()
             : DatabaseHelpers.GetRequiredString(spec, "name");
-        var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+        BlockTable bt = cache is not null
+            ? cache.GetBlockTable()
+            : (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
         if (!bt.Has(blockName))
         {
             throw new AcadGatewayException("not_found", $"Block definition '{blockName}' does not exist in this drawing.");
@@ -252,20 +282,12 @@ internal static class EntityBuilder
         };
     }
 
-    private static void AppendBlockAttributesIfAny(Transaction tr, BlockReference blockRef, JsonElement spec)
+    private static void AppendBlockAttributes(
+        Transaction tr,
+        BlockReference blockRef,
+        BlockTableRecord btr,
+        Dictionary<string, string>? overrides)
     {
-        var btr = (BlockTableRecord)tr.GetObject(blockRef.BlockTableRecord, OpenMode.ForRead);
-        if (!btr.HasAttributeDefinitions)
-        {
-            return;
-        }
-
-        Dictionary<string, string>? overrides = null;
-        if (spec.TryGetProperty("attributes", out JsonElement attrsEl) && attrsEl.ValueKind != JsonValueKind.Null)
-        {
-            overrides = DatabaseHelpers.ReadStringDictionary(attrsEl, "attributes");
-        }
-
         foreach (ObjectId objId in btr)
         {
             if (tr.GetObject(objId, OpenMode.ForRead, false) is not AttributeDefinition attDef || attDef.Constant)
