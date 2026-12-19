@@ -211,6 +211,37 @@ internal static class OutputProtocolTests
         string entitiesOut = ((TextContentBlock)compactEntities.Content[0]).Text!;
         AssertTrue(entitiesOut.Contains("Entities (1/12)", StringComparison.Ordinal) && entitiesOut.Contains("len:4.5", StringComparison.Ordinal), "compact entities reads total_matched and nested geometry.length");
 
+        string rawEntitiesNoTotal = JsonSerializer.Serialize(new
+        {
+            status = "success",
+            ok = true,
+            total_matched = (int?)null,
+            offset = 0,
+            count = 1,
+            has_more = true,
+            next_cursor = "1",
+            entities = new object[]
+            {
+                new
+                {
+                    handle = "1F4",
+                    type = "Line",
+                    layer = "WALLS",
+                    space = "model",
+                    color_index = 1,
+                    geometry = new { length = 4.5 },
+                },
+            },
+        });
+        CallToolResult compactEntitiesNoTotal = McpResultAdapter.Adapt("query_entities", rawEntitiesNoTotal, OutputFormat.Compact);
+        string entitiesNoTotalOut = ((TextContentBlock)compactEntitiesNoTotal.Content[0]).Text!;
+        AssertTrue(
+            entitiesNoTotalOut.Contains("Entities (1)", StringComparison.Ordinal) &&
+            !entitiesNoTotalOut.Contains("Entities (1/", StringComparison.Ordinal) &&
+            entitiesNoTotalOut.Contains("has_more: true", StringComparison.Ordinal) &&
+            entitiesNoTotalOut.Contains("len:4.5", StringComparison.Ordinal),
+            "compact entities falls back to returned count when total_matched is null");
+
         string malformedHelp = JsonSerializer.Serialize(new
         {
             status = "success",

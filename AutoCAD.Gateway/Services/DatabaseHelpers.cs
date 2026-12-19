@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
@@ -466,6 +469,23 @@ internal static class DatabaseHelpers
 
         return ids;
     }
+
+    private static readonly ConcurrentDictionary<RXClass, string> ClrTypeNameByRxClass = new();
+    private static RXClass? _entityRxClass;
+    private static RXClass? _dbTextRxClass;
+    private static RXClass? _mTextRxClass;
+    private static RXClass? _blockReferenceRxClass;
+
+    internal static RXClass EntityRxClass => _entityRxClass ??= RXObject.GetClass(typeof(Entity));
+    internal static RXClass DBTextRxClass => _dbTextRxClass ??= RXObject.GetClass(typeof(DBText));
+    internal static RXClass MTextRxClass => _mTextRxClass ??= RXObject.GetClass(typeof(MText));
+    internal static RXClass BlockReferenceRxClass => _blockReferenceRxClass ??= RXObject.GetClass(typeof(BlockReference));
+
+    internal static bool TryGetCachedClrTypeName(RXClass rxClass, [NotNullWhen(true)] out string? clrTypeName) =>
+        ClrTypeNameByRxClass.TryGetValue(rxClass, out clrTypeName);
+
+    internal static void CacheClrTypeName(RXClass rxClass, string clrTypeName) =>
+        ClrTypeNameByRxClass.TryAdd(rxClass, clrTypeName);
 
     internal static double[]? TryGetExtentsArray(Entity ent)
     {
