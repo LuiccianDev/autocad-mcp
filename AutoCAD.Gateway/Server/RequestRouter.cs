@@ -347,11 +347,23 @@ public sealed class RequestRouter
             return jsonBody;
         }
 
-        ReadOnlySpan<char> span = jsonBody.AsSpan().TrimEnd();
+        ReadOnlySpan<char> span = jsonBody.AsSpan().Trim();
         int closeIdx = span.Length - 1;
-        if (closeIdx < 1 || span[closeIdx] != '}')
+        if (closeIdx < 1 || span[0] != '{' || span[closeIdx] != '}')
         {
             return jsonBody;
+        }
+
+        // Fast path: skip full JsonDocument.Parse (which duplicates multi-megabyte payloads such as
+        // inline screenshots) when the envelope already includes top-level "ok" and lacks "duration_ms".
+        if (HasTopLevelOkProperty(span) && span.IndexOf("\"duration_ms\":", StringComparison.Ordinal) < 0)
+        {
+            double roundedFast = Math.Round(durationMs, 2);
+            return string.Concat(
+                span[..closeIdx],
+                ",\"duration_ms\":",
+                roundedFast.ToString(CultureInfo.InvariantCulture),
+                "}");
         }
 
         try
@@ -397,6 +409,21 @@ public sealed class RequestRouter
         }
     }
 
+    private static bool HasTopLevelOkProperty(ReadOnlySpan<char> jsonObject)
+    {
+        // Inspect the top-level prefix up to the first nested object/array opener.
+        int limit = Math.Min(jsonObject.Length, 160);
+        ReadOnlySpan<char> prefix = jsonObject[1..limit];
+        int nestedIdx = prefix.IndexOfAny('{', '[');
+        if (nestedIdx >= 0)
+        {
+            prefix = prefix[..nestedIdx];
+        }
+
+        return prefix.Contains("\"ok\":true", StringComparison.Ordinal) ||
+            prefix.Contains("\"ok\":false", StringComparison.Ordinal);
+    }
+
     private async Task<(int StatusCode, string ResponseBody)> HandleExecuteAsync(string body)
     {
         if (DocumentSessionManager.RestrictedExecutionEnabled)
@@ -418,6 +445,14 @@ public sealed class RequestRouter
         if (command.Contains('\0'))
         {
             return ErrorResult(400, "bad_argument", "'command' cannot contain NUL characters.");
+        }
+
+        if (command.Length > SecurityPolicy.MaxExecuteCommandLength)
+        {
+            return ErrorResult(
+                400,
+                "bad_argument",
+                $"'command' length ({command.Length}) exceeds maximum allowed ({SecurityPolicy.MaxExecuteCommandLength} characters).");
         }
 
         await Acad.RunOnDocumentAsync((doc, session) =>

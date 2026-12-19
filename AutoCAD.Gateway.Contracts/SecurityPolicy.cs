@@ -38,6 +38,39 @@ public static class SecurityPolicy
     /// <summary>Maximum geometry vertices or cumulative handle operations permitted per transaction.</summary>
     public const int MaxGeometryVertices = 10_000;
 
+    /// <summary>Maximum pending delegates permitted in <c>MainThread.Queue</c> before rejecting with <c>queue_full</c>.</summary>
+    public const int MaxMainThreadQueueDepth = 256;
+
+    /// <summary>Maximum pending CLI commands permitted in <c>AutoCADCommandDispatcher</c> before rejecting with <c>queue_full</c>.</summary>
+    public const int MaxCommandQueueDepth = 64;
+
+    /// <summary>Maximum character length permitted for a single <c>POST /execute</c> command string (64 KiB).</summary>
+    public const int MaxExecuteCommandLength = 64 * 1024;
+
+    /// <summary>Maximum attribute definitions permitted in a single <c>POST /blocks/define</c> request.</summary>
+    public const int MaxBlockAttributes = 256;
+
+    /// <summary>Maximum cumulative entities permitted to be produced by a single <c>POST /entities/explode</c> request.</summary>
+    public const int MaxExplodedEntities = 5_000;
+
+    /// <summary>Minimum safe hatch pattern scale permitted for non-<c>SOLID</c> hatch patterns.</summary>
+    public const double MinHatchScale = 1e-4;
+
+    /// <summary>Maximum permitted ratio of hatch boundary span to pattern scale for non-<c>SOLID</c> patterns.</summary>
+    public const double MaxHatchExtentToScaleRatio = 10_000.0;
+
+    /// <summary>Maximum entities scanned per synchronous context inspection call.</summary>
+    public const int MaxContextEntitiesScan = 50_000;
+
+    /// <summary>Maximum layers returned by <c>GET /context/layers</c>.</summary>
+    public const int MaxContextLayers = 2_000;
+
+    /// <summary>Maximum text entities returned by <c>GET /context/texts</c>.</summary>
+    public const int MaxContextTexts = 2_000;
+
+    /// <summary>Maximum block names returned by <c>GET /context/blocks</c>.</summary>
+    public const int MaxContextBlocks = 2_000;
+
     /// <summary>Supported raster image file extensions for PaperSpace/ModelSpace attachment.</summary>
     public static readonly string[] RasterImageExtensions =
     [
@@ -305,6 +338,62 @@ public static class SecurityPolicy
         double b1y = Math.Max(bMinY, bMaxY);
 
         return a0x <= b1x && a1x >= b0x && a0y <= b1y && a1y >= b0y;
+    }
+
+    /// <summary>
+    /// Validates that a hatch <paramref name="scale"/> is safe for <paramref name="pattern"/> and the
+    /// boundary dimensions (<paramref name="extentWidth"/> by <paramref name="extentHeight"/>),
+    /// preventing ultra-dense pattern evaluations from freezing AutoCAD's single-threaded UI loop.
+    /// </summary>
+    /// <param name="pattern">Hatch pattern name (for example <c>SOLID</c> or <c>ANSI31</c>).</param>
+    /// <param name="scale">Requested pattern scale factor.</param>
+    /// <param name="extentWidth">Non-negative horizontal span of the hatch boundary.</param>
+    /// <param name="extentHeight">Non-negative vertical span of the hatch boundary.</param>
+    /// <param name="error">Human-readable rejection reason when returning <see langword="false"/>.</param>
+    public static bool IsSafeHatchScale(
+        string? pattern,
+        double scale,
+        double extentWidth,
+        double extentHeight,
+        out string? error)
+    {
+        if (!double.IsFinite(scale) || scale <= 0)
+        {
+            error = "Hatch scale must be a finite number greater than zero.";
+            return false;
+        }
+
+        if (string.Equals(pattern?.Trim(), "SOLID", StringComparison.OrdinalIgnoreCase))
+        {
+            error = null;
+            return true;
+        }
+
+        if (scale < MinHatchScale)
+        {
+            error = $"Hatch scale {scale.ToString("G", CultureInfo.InvariantCulture)} is below the minimum safe scale ({MinHatchScale.ToString("G", CultureInfo.InvariantCulture)}) for non-SOLID patterns.";
+            return false;
+        }
+
+        if (!double.IsFinite(extentWidth) || !double.IsFinite(extentHeight) || extentWidth < 0 || extentHeight < 0)
+        {
+            error = "Hatch boundary extents must be finite non-negative dimensions.";
+            return false;
+        }
+
+        double maxExtent = Math.Max(extentWidth, extentHeight);
+        if (maxExtent > 0)
+        {
+            double ratio = maxExtent / scale;
+            if (!double.IsFinite(ratio) || ratio > MaxHatchExtentToScaleRatio)
+            {
+                error = $"Hatch pattern density (extent {maxExtent.ToString("G4", CultureInfo.InvariantCulture)} / scale {scale.ToString("G4", CultureInfo.InvariantCulture)}) exceeds the safe maximum ratio ({MaxHatchExtentToScaleRatio.ToString("G", CultureInfo.InvariantCulture)}).";
+                return false;
+            }
+        }
+
+        error = null;
+        return true;
     }
 
     /// <summary>

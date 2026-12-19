@@ -58,7 +58,7 @@ public static class GatewayProtocol
         "not_found" => 404,
         "busy" or "read_only" or "no_document" or "ambiguous_document" or "revision_conflict" or "already_running" or "already_exists" or "layer_in_use" or "unsaved_changes" or "autocad_error" or "civil_unavailable" => 409,
         "lisp_error" => 422,
-        "gateway_stopped" => 503,
+        "gateway_stopped" or "queue_full" => 503,
         "lisp_timeout" or "timeout" => 504,
         _ => 500,
     };
