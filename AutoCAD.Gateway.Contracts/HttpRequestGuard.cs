@@ -45,10 +45,23 @@ public static class HttpRequestGuard
         string headerText,
         out string method,
         out string rawTarget,
+        out Dictionary<string, string> headers) =>
+        TryParseHead(headerText, out method, out rawTarget, out _, out headers);
+
+    /// <summary>
+    /// Parses an HTTP/1.x request head into method, raw target, HTTP version, and case-insensitive headers.
+    /// Rejects malformed request lines, bare LF, pre-colon whitespace, and duplicate critical headers.
+    /// </summary>
+    public static bool TryParseHead(
+        string headerText,
+        out string method,
+        out string rawTarget,
+        out string httpVersion,
         out Dictionary<string, string> headers)
     {
         method = string.Empty;
         rawTarget = string.Empty;
+        httpVersion = string.Empty;
         headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         if (string.IsNullOrEmpty(headerText))
@@ -92,6 +105,7 @@ public static class HttpRequestGuard
         }
 
         rawTarget = parts[1];
+        httpVersion = parts[2];
 
         for (int i = 1; i < lines.Length; i++)
         {
@@ -114,15 +128,69 @@ public static class HttpRequestGuard
             }
 
             string value = line[(colon + 1)..].Trim(' ', '\t');
-            if (headers.ContainsKey(name) && SingleValueCriticalHeaders.Contains(name))
+            if (headers.TryGetValue(name, out string? existing))
             {
-                return false;
+                if (SingleValueCriticalHeaders.Contains(name))
+                {
+                    return false;
+                }
+
+                if (string.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(existing))
+                {
+                    headers[name] = string.IsNullOrEmpty(value) ? existing : $"{existing}, {value}";
+                    continue;
+                }
             }
 
             headers[name] = value;
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Evaluates whether an HTTP/1.x connection should remain persistent after serving a request
+    /// based on the parsed HTTP version and <c>Connection</c> header tokens per RFC 9112.
+    /// </summary>
+    public static bool ShouldKeepAlive(string httpVersion, IReadOnlyDictionary<string, string> headers)
+    {
+        bool hasClose = false;
+        bool hasKeepAlive = false;
+
+        if (headers.TryGetValue("Connection", out string? connectionHeader) &&
+            !string.IsNullOrWhiteSpace(connectionHeader))
+        {
+            foreach (string rawToken in connectionHeader.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string token = rawToken.Trim(' ', '\t');
+                if (token.Equals("close", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasClose = true;
+                }
+                else if (token.Equals("keep-alive", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasKeepAlive = true;
+                }
+            }
+        }
+
+        if (hasClose)
+        {
+            return false;
+        }
+
+        if (string.Equals(httpVersion, "HTTP/1.1", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (string.Equals(httpVersion, "HTTP/1.0", StringComparison.Ordinal))
+        {
+            return hasKeepAlive;
+        }
+
+        return false;
     }
 
     /// <summary>

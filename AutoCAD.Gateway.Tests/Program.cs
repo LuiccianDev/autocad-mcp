@@ -21,6 +21,7 @@ internal static class Program
         Run("HttpRequestGuard.Authorize rejects bad/empty tokens, DNS rebinding hosts, Origin/Referer, and non-JSON POST", TestAuthorizeRejections);
         Run("HttpRequestGuard.Admit checks auth before body limits, maps 405/415 codes, and enforces framing rules", TestAdmitFraming);
         Run("HttpRequestGuard.TryParseHead rejects bare LF, pre-colon whitespace, duplicate critical headers, and invalid HTTP versions", TestParseHeadHardening);
+        Run("HttpRequestGuard.ShouldKeepAlive evaluates HTTP/1.1, HTTP/1.0, and Connection header tokens per RFC 9112", TestShouldKeepAlive);
         Run("HttpRequestGuard.TrySplitTarget separates path, decodes query parameters, and rejects bad % escapes", TestSplitTarget);
         Run("GatewayProtocol resolves ports and normalizes HTTP URLs safely", TestGatewayProtocolHelpers);
         Run("QueryCursor validates signature, document, fingerprint, bounds, TTL, and revision", TestQueryCursor);
@@ -31,6 +32,8 @@ internal static class Program
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
+        await RunAsync("HttpWireCodec.WriteResponseAsync emits keep-alive/close headers and coalesces into one WriteAsync call", TestWriteResponseCoalescingAndKeepAliveAsync);
+        await RunAsync("Loopback keep-alive integration reuses one TCP socket, closes on Connection: close / HTTP/1.0 / 4xx refusal / pipelining / cap", TestKeepAliveLoopIntegrationAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
 
@@ -265,7 +268,9 @@ internal static class Program
         AssertEqual(5055, GatewayProtocol.ResolveConfiguredPort("99999", "ftp://127.0.0.1:9999"), "Rejects invalid port and non-HTTP URL");
 
         AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://localhost:5077", out Uri? normalized), "Valid HTTP URL");
-        AssertEqual("http://localhost:5077/", normalized!.AbsoluteUri, "Normalized trailing slash");
+        AssertEqual("http://127.0.0.1:5077/", normalized!.AbsoluteUri, "Canonicalized localhost to 127.0.0.1 with trailing slash");
+        AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://LOCALHOST", out Uri? defaultPortLocalhost), "Default port localhost accepted");
+        AssertEqual("http://127.0.0.1/", defaultPortLocalhost!.AbsoluteUri, "Default port localhost canonicalized to 127.0.0.1");
         AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("file:///C:/temp", out _), "Non-HTTP URL rejected");
     }
 
@@ -631,6 +636,357 @@ internal static class Program
             {
                 Directory.Delete(dir, recursive: true);
             }
+        }
+    }
+
+    private static void TestShouldKeepAlive()
+    {
+        string http11Default = "GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\n\r\n";
+        AssertTrue(HttpRequestGuard.TryParseHead(http11Default, out _, out _, out string v11, out var h11), "Parse HTTP/1.1 head");
+        AssertEqual("HTTP/1.1", v11, "Parsed HTTP/1.1 version");
+        AssertTrue(HttpRequestGuard.ShouldKeepAlive(v11, h11), "HTTP/1.1 defaults to keep-alive");
+
+        string http11Close = "GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nConnection: keep-alive, close\r\n\r\n";
+        AssertTrue(HttpRequestGuard.TryParseHead(http11Close, out _, out _, out string v11c, out var h11c), "Parse HTTP/1.1 close head");
+        AssertTrue(!HttpRequestGuard.ShouldKeepAlive(v11c, h11c), "Connection: close overrides keep-alive on HTTP/1.1");
+
+        string dupConn = "GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n";
+        AssertTrue(HttpRequestGuard.TryParseHead(dupConn, out _, out _, out string vDup, out var hDup), "Parse duplicate Connection lines");
+        AssertTrue(!HttpRequestGuard.ShouldKeepAlive(vDup, hDup), "Duplicate Connection headers preserve close token");
+
+        string http10Default = "GET /_ping HTTP/1.0\r\nHost: 127.0.0.1:5055\r\n\r\n";
+        AssertTrue(HttpRequestGuard.TryParseHead(http10Default, out _, out _, out string v10, out var h10), "Parse HTTP/1.0 head");
+        AssertEqual("HTTP/1.0", v10, "Parsed HTTP/1.0 version");
+        AssertTrue(!HttpRequestGuard.ShouldKeepAlive(v10, h10), "HTTP/1.0 defaults to close");
+
+        string http10KeepAlive = "GET /_ping HTTP/1.0\r\nHost: 127.0.0.1:5055\r\nConnection: Keep-Alive\r\n\r\n";
+        AssertTrue(HttpRequestGuard.TryParseHead(http10KeepAlive, out _, out _, out string v10k, out var h10k), "Parse HTTP/1.0 keep-alive head");
+        AssertTrue(HttpRequestGuard.ShouldKeepAlive(v10k, h10k), "HTTP/1.0 with Connection: keep-alive stays open");
+
+        AssertTrue(!HttpRequestGuard.ShouldKeepAlive("HTTP/0.9", h11), "Unsupported version closes");
+    }
+
+    private sealed class CountingWriteStream : MemoryStream
+    {
+        public int WriteCalls { get; private set; }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default)
+        {
+            WriteCalls++;
+            return base.WriteAsync(buffer, cancellationToken);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken cancellationToken)
+        {
+            WriteCalls++;
+            return base.WriteAsync(buffer, offset, count, cancellationToken);
+        }
+    }
+
+    private static async Task TestWriteResponseCoalescingAndKeepAliveAsync()
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("{\"ok\":true,\"status\":\"success\"}");
+
+        using (var defaultStream = new CountingWriteStream())
+        {
+            await HttpWireCodec.WriteResponseAsync(defaultStream, 200, payload);
+            AssertEqual(1, defaultStream.WriteCalls, "Default WriteResponseAsync performs exactly one WriteAsync call");
+            string text = Encoding.UTF8.GetString(defaultStream.ToArray());
+            AssertTrue(text.Contains("\r\nConnection: close\r\n\r\n", StringComparison.Ordinal), "Default emits Connection: close");
+            AssertTrue(!text.Contains("Keep-Alive:", StringComparison.Ordinal), "Default omits Keep-Alive header");
+            AssertTrue(text.EndsWith("{\"ok\":true,\"status\":\"success\"}", StringComparison.Ordinal), "Payload appended cleanly");
+        }
+
+        using (var keepAliveStream = new CountingWriteStream())
+        {
+            await HttpWireCodec.WriteResponseAsync(keepAliveStream, 200, payload, keepAlive: true);
+            AssertEqual(1, keepAliveStream.WriteCalls, "Keep-alive WriteResponseAsync performs exactly one WriteAsync call");
+            string text = Encoding.UTF8.GetString(keepAliveStream.ToArray());
+            AssertTrue(text.Contains("\r\nConnection: keep-alive\r\n", StringComparison.Ordinal), "Keep-alive emits Connection: keep-alive");
+            AssertTrue(
+                text.Contains($"\r\nKeep-Alive: timeout={HttpWireCodec.DefaultKeepAliveTimeoutSeconds}\r\n\r\n", StringComparison.Ordinal),
+                "Keep-alive emits Keep-Alive: timeout=45");
+            AssertTrue(text.EndsWith("{\"ok\":true,\"status\":\"success\"}", StringComparison.Ordinal), "Keep-alive payload appended cleanly");
+        }
+    }
+
+    private static async Task<(string Head, string Body)> ReadHttpResponseAsync(NetworkStream stream)
+    {
+        var headRes = await HttpWireCodec.ReadHeadAsync(stream, 8192);
+        AssertTrue(!headRes.Closed && !headRes.HeaderTooLarge, "Response head read cleanly");
+
+        int contentLength = 0;
+        foreach (string line in headRes.HeaderText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+            {
+                contentLength = int.Parse(line["Content-Length:".Length..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
+        var bodyRes = await HttpWireCodec.ReadBodyAsync(stream, contentLength, headRes.LeftoverBytes);
+        AssertTrue(bodyRes.IsComplete && !bodyRes.InvalidUtf8, "Response body complete");
+        return (headRes.HeaderText, bodyRes.Body);
+    }
+
+    private static async Task RunKeepAliveHarnessAsync(
+        TcpClient serverClient,
+        int port,
+        string token,
+        int maxRequestsPerConnection = 1000)
+    {
+        using (serverClient)
+        {
+            serverClient.NoDelay = true;
+            await using NetworkStream s = serverClient.GetStream();
+            int served = 0;
+            while (true)
+            {
+                var head = await HttpWireCodec.ReadHeadAsync(s, GatewayProtocol.MaxHeaderBytes);
+                if (head.Closed)
+                {
+                    return;
+                }
+
+                if (!HttpRequestGuard.TryParseHead(
+                    head.HeaderText, out string method, out string target, out string version, out var headers))
+                {
+                    byte[] bad = Encoding.UTF8.GetBytes("{\"status\":\"error\",\"ok\":false}");
+                    await HttpWireCodec.WriteResponseAsync(s, 400, bad, keepAlive: false);
+                    await HttpWireCodec.FinishRefusalAsync(serverClient.Client, s, 65536, TimeSpan.FromSeconds(2));
+                    return;
+                }
+
+                Admission admission = HttpRequestGuard.Admit(method, headers, token, port);
+                if (!admission.Admitted)
+                {
+                    byte[] refusal = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(admission.Refusal, GatewayProtocol.WireJsonOptions);
+                    await HttpWireCodec.WriteResponseAsync(s, admission.Status, refusal, keepAlive: false);
+                    await HttpWireCodec.FinishRefusalAsync(serverClient.Client, s, 65536, TimeSpan.FromSeconds(2));
+                    return;
+                }
+
+                bool hasPipelined = head.LeftoverBytes.Length > admission.ContentLength;
+                var body = await HttpWireCodec.ReadBodyAsync(s, admission.ContentLength, head.LeftoverBytes);
+                if (!body.IsComplete || body.InvalidUtf8)
+                {
+                    byte[] badBody = Encoding.UTF8.GetBytes("{\"status\":\"error\",\"ok\":false}");
+                    await HttpWireCodec.WriteResponseAsync(s, 400, badBody, keepAlive: false);
+                    await HttpWireCodec.FinishRefusalAsync(serverClient.Client, s, 65536, TimeSpan.FromSeconds(2));
+                    return;
+                }
+
+                served++;
+                bool keepAlive = served < maxRequestsPerConnection &&
+                    !hasPipelined &&
+                    HttpRequestGuard.ShouldKeepAlive(version, headers);
+
+                byte[] resp = Encoding.UTF8.GetBytes($"{{\"status\":\"success\",\"ok\":true,\"seq\":{served},\"method\":\"{method}\",\"target\":\"{target}\"}}");
+                await HttpWireCodec.WriteResponseAsync(s, 200, resp, keepAlive: keepAlive);
+                if (!keepAlive)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static async Task TestKeepAliveLoopIntegrationAsync()
+    {
+        const string token = "keepalive-test-token-123456";
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            // 1. Multiple sequential GET and POST requests over one TcpClient connection
+            var seqServer = Task.Run(async () =>
+            {
+                TcpClient sc = await listener.AcceptTcpClientAsync();
+                await RunKeepAliveHarnessAsync(sc, port, token);
+            });
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await using NetworkStream cs = client.GetStream();
+
+                byte[] req1 = Encoding.ASCII.GetBytes(
+                    $"GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\n\r\n");
+                await cs.WriteAsync(req1);
+                await cs.FlushAsync();
+                var (h1, b1) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h1.Contains("Connection: keep-alive", StringComparison.OrdinalIgnoreCase), "First GET keeps alive");
+                AssertTrue(b1.Contains("\"seq\":1", StringComparison.Ordinal), "First GET seq=1");
+
+                byte[] postBody = Encoding.UTF8.GetBytes("{\"command\":\"_.REGEN\\n\"}");
+                byte[] req2 = Encoding.ASCII.GetBytes(
+                    $"POST /execute HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\nContent-Type: application/json\r\nContent-Length: {postBody.Length}\r\n\r\n")
+                    .ConcatBytes(postBody);
+                await cs.WriteAsync(req2);
+                await cs.FlushAsync();
+                var (h2, b2) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h2.Contains("Connection: keep-alive", StringComparison.OrdinalIgnoreCase), "Second POST keeps alive");
+                AssertTrue(b2.Contains("\"seq\":2", StringComparison.Ordinal), "Second POST seq=2");
+
+                byte[] req3 = Encoding.ASCII.GetBytes(
+                    $"GET /_tools HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\nConnection: close\r\n\r\n");
+                await cs.WriteAsync(req3);
+                await cs.FlushAsync();
+                var (h3, b3) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h3.Contains("Connection: close", StringComparison.OrdinalIgnoreCase), "Connection: close honored");
+                AssertTrue(b3.Contains("\"seq\":3", StringComparison.Ordinal), "Third GET seq=3");
+
+                byte[] eofBuf = new byte[1];
+                AssertEqual(0, await cs.ReadAsync(eofBuf), "Socket closed by server after Connection: close");
+            }
+            await seqServer;
+
+            // 2. HTTP/1.0 without Connection: keep-alive closes after one response
+            var http10Server = Task.Run(async () =>
+            {
+                TcpClient sc = await listener.AcceptTcpClientAsync();
+                await RunKeepAliveHarnessAsync(sc, port, token);
+            });
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await using NetworkStream cs = client.GetStream();
+
+                byte[] req = Encoding.ASCII.GetBytes(
+                    $"GET /_ping HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\n\r\n");
+                await cs.WriteAsync(req);
+                await cs.FlushAsync();
+                var (h, _) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h.Contains("Connection: close", StringComparison.OrdinalIgnoreCase), "HTTP/1.0 closes by default");
+                byte[] eofBuf = new byte[1];
+                AssertEqual(0, await cs.ReadAsync(eofBuf), "Socket closed after HTTP/1.0 response");
+            }
+            await http10Server;
+
+            // 3. 4xx refusal closes and drains unread request bytes
+            var refusalServer = Task.Run(async () =>
+            {
+                TcpClient sc = await listener.AcceptTcpClientAsync();
+                await RunKeepAliveHarnessAsync(sc, port, token);
+            });
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await using NetworkStream cs = client.GetStream();
+
+                byte[] req = Encoding.ASCII.GetBytes(
+                    $"POST /execute HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: wrong\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n{{\"cmd\":\"ignored\"}}");
+                await cs.WriteAsync(req);
+                await cs.FlushAsync();
+                client.Client.Shutdown(SocketShutdown.Send);
+                var (h, _) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h.StartsWith("HTTP/1.1 403 Forbidden", StringComparison.Ordinal), "Unauthorized refused with 403");
+                AssertTrue(h.Contains("Connection: close", StringComparison.OrdinalIgnoreCase), "403 refusal emits Connection: close");
+                byte[] eofBuf = new byte[1];
+                AssertEqual(0, await cs.ReadAsync(eofBuf), "Socket closed after 403 refusal");
+            }
+            await refusalServer;
+
+            // 4. Per-connection request cap closes cleanly with Connection: close on final response
+            var capServer = Task.Run(async () =>
+            {
+                TcpClient sc = await listener.AcceptTcpClientAsync();
+                await RunKeepAliveHarnessAsync(sc, port, token, maxRequestsPerConnection: 2);
+            });
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await using NetworkStream cs = client.GetStream();
+                byte[] req = Encoding.ASCII.GetBytes(
+                    $"GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\n\r\n");
+
+                await cs.WriteAsync(req);
+                await cs.FlushAsync();
+                var (h1, _) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h1.Contains("Connection: keep-alive", StringComparison.OrdinalIgnoreCase), "Request 1 of 2 keeps alive");
+
+                await cs.WriteAsync(req);
+                await cs.FlushAsync();
+                var (h2, _) = await ReadHttpResponseAsync(cs);
+                AssertTrue(h2.Contains("Connection: close", StringComparison.OrdinalIgnoreCase), "Request 2 of 2 closes on cap");
+                byte[] eofBuf = new byte[1];
+                AssertEqual(0, await cs.ReadAsync(eofBuf), "Socket closed after hitting request cap");
+            }
+            await capServer;
+
+            // 5. Unconsumed pipelined bytes beyond Content-Length send Connection: close and close the socket
+            var pipelineServer = Task.Run(async () =>
+            {
+                TcpClient sc = await listener.AcceptTcpClientAsync();
+                await RunKeepAliveHarnessAsync(sc, port, token);
+            });
+            using (var client = new TcpClient())
+            {
+                await client.ConnectAsync(IPAddress.Loopback, port);
+                await using NetworkStream cs = client.GetStream();
+                byte[] pipelined = Encoding.ASCII.GetBytes(
+                    $"GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\n\r\n" +
+                    $"GET /_tools HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{GatewayProtocol.TokenHeader}: {token}\r\n\r\n");
+                await cs.WriteAsync(pipelined);
+                await cs.FlushAsync();
+
+                var (hPipe, _) = await ReadHttpResponseAsync(cs);
+                AssertTrue(hPipe.Contains("Connection: close", StringComparison.OrdinalIgnoreCase), "Pipelined extra bytes force Connection: close");
+                byte[] eofBuf = new byte[1];
+                AssertEqual(0, await cs.ReadAsync(eofBuf), "Socket closed after pipelined request");
+            }
+            await pipelineServer;
+
+            // 6. .NET SocketsHttpHandler reuses a single TCP connection across sequential requests
+            int acceptedCount = 0;
+            using var poolCts = new System.Threading.CancellationTokenSource();
+            var poolServer = Task.Run(async () =>
+            {
+                while (!poolCts.IsCancellationRequested)
+                {
+                    TcpClient sc;
+                    try
+                    {
+                        sc = await listener.AcceptTcpClientAsync(poolCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    System.Threading.Interlocked.Increment(ref acceptedCount);
+                    _ = RunKeepAliveHarnessAsync(sc, port, token);
+                }
+            });
+
+            using (var handler = new System.Net.Http.SocketsHttpHandler
+            {
+                UseProxy = false,
+                AllowAutoRedirect = false,
+                PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            })
+            using (var http = new System.Net.Http.HttpClient(handler))
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    using var req = new System.Net.Http.HttpRequestMessage(
+                        System.Net.Http.HttpMethod.Get,
+                        $"http://127.0.0.1:{port}/_ping");
+                    req.Headers.TryAddWithoutValidation(GatewayProtocol.TokenHeader, token);
+                    using var resp = await http.SendAsync(req);
+                    AssertEqual(HttpStatusCode.OK, resp.StatusCode, $"Pooled GET #{i + 1} succeeds");
+                    _ = await resp.Content.ReadAsStringAsync();
+                }
+            }
+
+            poolCts.Cancel();
+            await poolServer;
+            AssertEqual(1, acceptedCount, "SocketsHttpHandler reused a single TCP connection across 5 sequential requests");
+        }
+        finally
+        {
+            listener.Stop();
         }
     }
 
