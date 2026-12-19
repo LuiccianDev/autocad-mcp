@@ -159,37 +159,147 @@ public static class EntityQueryService
 
         return Acad.Read(ctx =>
         {
-            ObjectId id = Acad.ToObjectId(ctx.Db, handle);
-            if (ctx.Tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent)
-            {
-                throw new AcadGatewayException("not_found", $"Object '{handle}' is not a drawing entity.");
-            }
-
-            string dxfType = ent.GetRXClass().DxfName ?? ent.GetType().Name.ToUpperInvariant();
-            double[]? extents = DatabaseHelpers.TryGetExtentsArray(ent);
-            object geometry = ExtractDetailedGeometry(ctx.Tr, ent);
-
+            object entity = ReadEntityDetailsInTransaction(ctx.Db, ctx.Tr, handle);
             return JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
                 document = ctx.Doc.Name,
                 revision = ctx.Session.Revision,
-                entity = new
-                {
-                    handle = ent.Handle.ToString(),
-                    type = dxfType,
-                    clr_type = ent.GetType().Name,
-                    layer = ent.Layer,
-                    color_index = ent.ColorIndex,
-                    linetype = ent.Linetype,
-                    lineweight = ent.LineWeight.ToString(),
-                    visible = ent.Visible,
-                    extents,
-                    geometry,
-                },
+                entity,
             }, GatewayProtocol.WireJsonOptions);
         }, documentName: documentName);
+    }
+
+    /// <summary>
+    /// Reads detailed properties and geometry for 1 to <see cref="SecurityPolicy.MaxBatchOperations"/> entity handles
+    /// inside a single read-only <c>Acad.Read</c> transaction, returning ordered per-handle results.
+    /// </summary>
+    public static Task<string> GetBatchAsync(string body)
+    {
+        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        if (!root.TryGetProperty("handles", out JsonElement handlesEl) || handlesEl.ValueKind != JsonValueKind.Array)
+        {
+            throw new AcadGatewayException("bad_argument", "'handles' must be an array of hexadecimal entity handles.");
+        }
+
+        int count = handlesEl.GetArrayLength();
+        if (count == 0 || count > SecurityPolicy.MaxBatchOperations)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"'handles' must contain between 1 and {SecurityPolicy.MaxBatchOperations} items (got {count}).");
+        }
+
+        var requestedHandles = new List<string>(count);
+        foreach (JsonElement item in handlesEl.EnumerateArray())
+        {
+            requestedHandles.Add(item.ValueKind == JsonValueKind.String ? (item.GetString() ?? string.Empty).Trim() : string.Empty);
+        }
+
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+
+        return Acad.Read(ctx =>
+        {
+            var results = new List<object>(count);
+            int succeeded = 0;
+            int failed = 0;
+
+            for (int i = 0; i < requestedHandles.Count; i++)
+            {
+                string rawHandle = requestedHandles[i];
+                if (!SecurityPolicy.IsValidEntityHandle(rawHandle))
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = false,
+                        error_code = "bad_handle",
+                        error = $"'{rawHandle}' is not a valid hexadecimal entity handle.",
+                    });
+                    continue;
+                }
+
+                try
+                {
+                    object entity = ReadEntityDetailsInTransaction(ctx.Db, ctx.Tr, rawHandle);
+                    succeeded++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = true,
+                        entity,
+                    });
+                }
+                catch (AcadGatewayException ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = false,
+                        error_code = ex.Code,
+                        error = ex.Message,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = false,
+                        error_code = "autocad_error",
+                        error = ex.Message,
+                    });
+                }
+            }
+
+            string status = failed == 0 ? "success" : (succeeded == 0 ? "error" : "partial_error");
+            return JsonSerializer.Serialize(new
+            {
+                status,
+                ok = failed == 0,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+                count,
+                succeeded,
+                failed,
+                results,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName);
+    }
+
+    private static object ReadEntityDetailsInTransaction(Database db, Transaction tr, string handle)
+    {
+        ObjectId id = Acad.ToObjectId(db, handle);
+        if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent)
+        {
+            throw new AcadGatewayException("not_found", $"Object '{handle}' is not a drawing entity.");
+        }
+
+        string dxfType = ent.GetRXClass().DxfName ?? ent.GetType().Name.ToUpperInvariant();
+        double[]? extents = DatabaseHelpers.TryGetExtentsArray(ent);
+        object geometry = ExtractDetailedGeometry(tr, ent);
+
+        return new
+        {
+            handle = ent.Handle.ToString(),
+            type = dxfType,
+            clr_type = ent.GetType().Name,
+            layer = ent.Layer,
+            color_index = ent.ColorIndex,
+            linetype = ent.Linetype,
+            lineweight = ent.LineWeight.ToString(),
+            visible = ent.Visible,
+            extents,
+            geometry,
+        };
     }
 
     private static HashSet<string>? ReadFilterSet(JsonElement root, string key)

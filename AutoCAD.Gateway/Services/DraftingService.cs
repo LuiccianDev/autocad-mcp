@@ -16,6 +16,26 @@ namespace AutoCAD.Gateway.Services;
 /// </summary>
 public static class DraftingService
 {
+    internal readonly record struct DimensionCreationResult(
+        string Handle,
+        string DimType,
+        string Space,
+        string DimStyle,
+        double TextHeight,
+        double ArrowSize,
+        double DimScale,
+        bool Calibrated);
+
+    internal readonly record struct HatchCreationResult(
+        string Handle,
+        string Pattern,
+        bool Associative);
+
+    internal readonly record struct TableCreationResult(
+        string Handle,
+        int TotalRows,
+        int Cols);
+
     /// <summary>Creates a native aligned, rotated, radial, diametric, or angular dimension entity.</summary>
     /// <param name="body">JSON payload describing dimension type, definition points, style, override text, and entity metadata.</param>
     /// <returns>Serialized JSON confirmation with entity handle and revision.</returns>
@@ -23,9 +43,38 @@ public static class DraftingService
     public static Task<string> CreateDimensionAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
-        string dimType = DatabaseHelpers.GetRequiredString(root, "type").ToLowerInvariant();
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return Acad.Write(ctx =>
+        {
+            DimensionCreationResult res = CreateDimensionInTransaction(ctx.Db, ctx.Tr, root);
+            return JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle = res.Handle,
+                type = res.DimType,
+                space = res.Space,
+                dim_style = res.DimStyle,
+                text_height = res.TextHeight,
+                arrow_size = res.ArrowSize,
+                dim_scale = res.DimScale,
+                calibrated = res.Calibrated,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName, expectedRevision: expectedRevision);
+    }
+
+    internal static DimensionCreationResult CreateDimensionInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement root,
+        string? fallbackLayer = null)
+    {
+        string dimType = (DatabaseHelpers.GetStringOpt(root, "dim_type")
+            ?? DatabaseHelpers.GetRequiredString(root, "type")).Trim().ToLowerInvariant();
         string textOverride = DatabaseHelpers.GetStringOpt(root, "text_override") ?? string.Empty;
         string? dimStyleName = DatabaseHelpers.GetStringOpt(root, "dim_style");
         double? textHeight = DatabaseHelpers.GetFiniteDoubleOpt(root, "text_height");
@@ -54,61 +103,52 @@ public static class DraftingService
             throw new AcadGatewayException("bad_argument", spaceErr ?? "'space' must be 'model' or 'paper'.");
         }
 
-        return Acad.Write(ctx =>
+        ObjectId dimStyleId = db.Dimstyle;
+        if (hasExplicitStyle)
         {
-            ObjectId dimStyleId = ctx.Db.Dimstyle;
-            if (hasExplicitStyle)
+            var dst = (DimStyleTable)tr.GetObject(db.DimStyleTableId, OpenMode.ForRead);
+            string trimmedStyle = dimStyleName!.Trim();
+            if (!dst.Has(trimmedStyle))
             {
-                var dst = (DimStyleTable)ctx.Tr.GetObject(ctx.Db.DimStyleTableId, OpenMode.ForRead);
-                string trimmedStyle = dimStyleName!.Trim();
-                if (!dst.Has(trimmedStyle))
-                {
-                    throw new AcadGatewayException("not_found", $"Dimension style '{trimmedStyle}' does not exist.");
-                }
-
-                dimStyleId = dst[trimmedStyle];
+                throw new AcadGatewayException("not_found", $"Dimension style '{trimmedStyle}' does not exist.");
             }
 
-            var styleRecord = (DimStyleTableRecord)ctx.Tr.GetObject(dimStyleId, OpenMode.ForRead);
-            BlockTableRecord space = DatabaseHelpers.OpenSpace(ctx.Db, ctx.Tr, canonicalSpace, OpenMode.ForWrite);
-            bool calibrated = false;
-            Dimension dim = DatabaseHelpers.CreateAndAppend(
-                space,
-                ctx.Tr,
-                ctx.Db,
-                () => BuildDimension(root, dimType, textOverride, dimStyleId),
-                d =>
-                {
-                    DatabaseHelpers.ValidateAndApplyEntityProperties(d, ctx.Db, ctx.Tr, root);
-                    ApplyDimensionSizing(
-                        d,
-                        ctx.Db,
-                        styleRecord,
-                        canonicalSpace,
-                        hasExplicitStyle,
-                        dimStyleId,
-                        textHeight,
-                        arrowSize,
-                        dimScale,
-                        out calibrated);
-                });
+            dimStyleId = dst[trimmedStyle];
+        }
 
-            return JsonSerializer.Serialize(new
+        var styleRecord = (DimStyleTableRecord)tr.GetObject(dimStyleId, OpenMode.ForRead);
+        BlockTableRecord space = DatabaseHelpers.OpenSpace(db, tr, canonicalSpace, OpenMode.ForWrite);
+        bool calibrated = false;
+        Dimension dim = DatabaseHelpers.CreateAndAppend(
+            space,
+            tr,
+            db,
+            () => BuildDimension(root, dimType, textOverride, dimStyleId),
+            d =>
             {
-                status = "success",
-                ok = true,
-                handle = dim.ObjectId.Handle.ToString(),
-                type = dimType,
-                space = canonicalSpace,
-                dim_style = styleRecord.Name,
-                text_height = Math.Round(dim.Dimtxt, 4),
-                arrow_size = Math.Round(dim.Dimasz, 4),
-                dim_scale = Math.Round(dim.Dimscale, 4),
-                calibrated,
-                document = ctx.Doc.Name,
-                revision = ctx.Session.Revision,
-            }, GatewayProtocol.WireJsonOptions);
-        }, documentName: documentName, expectedRevision: expectedRevision);
+                DatabaseHelpers.ValidateAndApplyEntityProperties(d, db, tr, root, fallbackLayer);
+                ApplyDimensionSizing(
+                    d,
+                    db,
+                    styleRecord,
+                    canonicalSpace,
+                    hasExplicitStyle,
+                    dimStyleId,
+                    textHeight,
+                    arrowSize,
+                    dimScale,
+                    out calibrated);
+            });
+
+        return new DimensionCreationResult(
+            dim.ObjectId.Handle.ToString(),
+            dimType,
+            canonicalSpace,
+            styleRecord.Name,
+            Math.Round(dim.Dimtxt, 4),
+            Math.Round(dim.Dimasz, 4),
+            Math.Round(dim.Dimscale, 4),
+            calibrated);
     }
 
     private static void ApplyDimensionSizing(
@@ -250,6 +290,29 @@ public static class DraftingService
     public static Task<string> CreateMLeaderAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return Acad.Write(ctx =>
+        {
+            string handle = CreateMLeaderInTransaction(ctx.Db, ctx.Tr, root);
+            return JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName, expectedRevision: expectedRevision);
+    }
+
+    internal static string CreateMLeaderInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement root,
+        string? fallbackLayer = null)
+    {
         Point3d arrowPt = DatabaseHelpers.ReadRequiredPoint3d(root, "arrow_point", "arrow_x", "arrow_y", "arrow_z");
         Point3d landingPt = DatabaseHelpers.ReadRequiredPoint3d(root, "landing_point", "landing_x", "landing_y", "landing_z");
         string text = DatabaseHelpers.GetRequiredString(root, "text");
@@ -261,54 +324,41 @@ public static class DraftingService
             throw new AcadGatewayException("bad_argument", "'text_height' and optional 'arrow_size' must be greater than zero.");
         }
 
-        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
-        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
-
-        return Acad.Write(ctx =>
+        BlockTableRecord space = DatabaseHelpers.OpenSpace(db, tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
+        var ml = new MLeader();
+        using var mtext = new MText();
+        try
         {
-            BlockTableRecord space = DatabaseHelpers.OpenSpace(ctx.Db, ctx.Tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
-            var ml = new MLeader();
-            using var mtext = new MText();
-            try
+            ml.SetDatabaseDefaults(db);
+            ml.MLeaderStyle = db.MLeaderstyle;
+            mtext.SetDatabaseDefaults(db);
+            mtext.Contents = text;
+            mtext.TextHeight = textHeight;
+            mtext.Location = landingPt;
+
+            ml.ContentType = ContentType.MTextContent;
+            ml.MText = mtext;
+            ml.TextLocation = landingPt;
+            if (arrowSize.HasValue)
             {
-                ml.SetDatabaseDefaults(ctx.Db);
-                ml.MLeaderStyle = ctx.Db.MLeaderstyle;
-                mtext.SetDatabaseDefaults(ctx.Db);
-                mtext.Contents = text;
-                mtext.TextHeight = textHeight;
-                mtext.Location = landingPt;
-
-                ml.ContentType = ContentType.MTextContent;
-                ml.MText = mtext;
-                ml.TextLocation = landingPt;
-                if (arrowSize.HasValue)
-                {
-                    ml.ArrowSize = arrowSize.Value;
-                }
-
-                int leaderIdx = ml.AddLeader();
-                int lineIdx = ml.AddLeaderLine(leaderIdx);
-                ml.AddFirstVertex(lineIdx, arrowPt);
-                ml.AddLastVertex(lineIdx, landingPt);
-
-                DatabaseHelpers.ValidateAndApplyEntityProperties(ml, ctx.Db, ctx.Tr, root);
-            }
-            catch
-            {
-                ml.Dispose();
-                throw;
+                ml.ArrowSize = arrowSize.Value;
             }
 
-            ObjectId id = DatabaseHelpers.AppendEntity(space, ctx.Tr, ml);
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                handle = id.Handle.ToString(),
-                document = ctx.Doc.Name,
-                revision = ctx.Session.Revision,
-            }, GatewayProtocol.WireJsonOptions);
-        }, documentName: documentName, expectedRevision: expectedRevision);
+            int leaderIdx = ml.AddLeader();
+            int lineIdx = ml.AddLeaderLine(leaderIdx);
+            ml.AddFirstVertex(lineIdx, arrowPt);
+            ml.AddLastVertex(lineIdx, landingPt);
+
+            DatabaseHelpers.ValidateAndApplyEntityProperties(ml, db, tr, root, fallbackLayer);
+        }
+        catch
+        {
+            ml.Dispose();
+            throw;
+        }
+
+        ObjectId id = DatabaseHelpers.AppendEntity(space, tr, ml);
+        return id.Handle.ToString();
     }
 
     /// <summary>Creates a native solid or patterned <see cref="Hatch"/> from closed boundary handles or 2D polygon vertices.</summary>
@@ -318,6 +368,31 @@ public static class DraftingService
     public static Task<string> CreateHatchAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return Acad.Write(ctx =>
+        {
+            HatchCreationResult res = CreateHatchInTransaction(ctx.Db, ctx.Tr, root);
+            return JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle = res.Handle,
+                pattern = res.Pattern,
+                associative = res.Associative,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName, expectedRevision: expectedRevision);
+    }
+
+    internal static HatchCreationResult CreateHatchInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement root,
+        string? fallbackLayer = null)
+    {
         string pattern = (DatabaseHelpers.GetStringOpt(root, "pattern") ?? "ANSI31").Trim();
         if (!SecurityPolicy.IsValidSymbolName(pattern))
         {
@@ -360,70 +435,54 @@ public static class DraftingService
         }
 
         List<Point2d>? polyPts = hasPoints ? ReadPoint2dLoop(ptsEl) : null;
-        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
-        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+        var loopIds = hasHandles ? DatabaseHelpers.ResolveHandles(db, root) : null;
+        BlockTableRecord space = DatabaseHelpers.OpenSpace(db, tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
 
-        return Acad.Write(ctx =>
+        Hatch hatch = DatabaseHelpers.CreateAndAppend(
+            space,
+            tr,
+            db,
+            static () => new Hatch(),
+            h =>
+            {
+                DatabaseHelpers.ValidateAndApplyEntityProperties(h, db, tr, root, fallbackLayer);
+                h.HatchObjectType = HatchObjectType.HatchObject;
+                h.SetHatchPattern(HatchPatternType.PreDefined, pattern);
+                if (!string.Equals(pattern, "SOLID", StringComparison.OrdinalIgnoreCase))
+                {
+                    h.PatternScale = scale;
+                    h.PatternAngle = DatabaseHelpers.ToRadians(angleDeg);
+                }
+            });
+
+        ObjectId hatchId = hatch.ObjectId;
+        hatch.Associative = associative;
+
+        if (loopIds is not null)
         {
-            var loopIds = hasHandles ? DatabaseHelpers.ResolveHandles(ctx.Db, root) : null;
-            BlockTableRecord space = DatabaseHelpers.OpenSpace(ctx.Db, ctx.Tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
-
-            Hatch hatch = DatabaseHelpers.CreateAndAppend(
-                space,
-                ctx.Tr,
-                ctx.Db,
-                static () => new Hatch(),
-                h =>
-                {
-                    DatabaseHelpers.ValidateAndApplyEntityProperties(h, ctx.Db, ctx.Tr, root);
-                    h.HatchObjectType = HatchObjectType.HatchObject;
-                    h.SetHatchPattern(HatchPatternType.PreDefined, pattern);
-                    if (!string.Equals(pattern, "SOLID", StringComparison.OrdinalIgnoreCase))
-                    {
-                        h.PatternScale = scale;
-                        h.PatternAngle = DatabaseHelpers.ToRadians(angleDeg);
-                    }
-                });
-
-            ObjectId hatchId = hatch.ObjectId;
-            hatch.Associative = associative;
-
-            if (loopIds is not null)
+            using var objIds = new ObjectIdCollection();
+            foreach (ObjectId lid in loopIds)
             {
-                using var objIds = new ObjectIdCollection();
-                foreach (ObjectId lid in loopIds)
-                {
-                    objIds.Add(lid);
-                }
-
-                hatch.AppendLoop(HatchLoopTypes.Default, objIds);
-            }
-            else if (polyPts is not null)
-            {
-                var p2dCol = new Point2dCollection(polyPts.Count);
-                var bulges = new DoubleCollection(polyPts.Count);
-                foreach (Point2d pt in polyPts)
-                {
-                    p2dCol.Add(pt);
-                    bulges.Add(0.0);
-                }
-
-                hatch.AppendLoop(HatchLoopTypes.External, p2dCol, bulges);
+                objIds.Add(lid);
             }
 
-            hatch.EvaluateHatch(true);
-
-            return JsonSerializer.Serialize(new
+            hatch.AppendLoop(HatchLoopTypes.Default, objIds);
+        }
+        else if (polyPts is not null)
+        {
+            var p2dCol = new Point2dCollection(polyPts.Count);
+            var bulges = new DoubleCollection(polyPts.Count);
+            foreach (Point2d pt in polyPts)
             {
-                status = "success",
-                ok = true,
-                handle = hatchId.Handle.ToString(),
-                pattern,
-                associative,
-                document = ctx.Doc.Name,
-                revision = ctx.Session.Revision,
-            }, GatewayProtocol.WireJsonOptions);
-        }, documentName: documentName, expectedRevision: expectedRevision);
+                p2dCol.Add(pt);
+                bulges.Add(0.0);
+            }
+
+            hatch.AppendLoop(HatchLoopTypes.External, p2dCol, bulges);
+        }
+
+        hatch.EvaluateHatch(true);
+        return new HatchCreationResult(hatchId.Handle.ToString(), pattern, associative);
     }
 
     /// <summary>Creates a structured AutoCAD <see cref="Table"/> entity inside one <c>Acad.Write</c> transaction.</summary>
@@ -433,6 +492,31 @@ public static class DraftingService
     public static Task<string> CreateTableAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return Acad.Write(ctx =>
+        {
+            TableCreationResult res = CreateTableInTransaction(ctx.Db, ctx.Tr, root);
+            return JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle = res.Handle,
+                rows = res.TotalRows,
+                cols = res.Cols,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName, expectedRevision: expectedRevision);
+    }
+
+    internal static TableCreationResult CreateTableInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement root,
+        string? fallbackLayer = null)
+    {
         Point3d position = DatabaseHelpers.ReadRequiredPoint3d(root, "position", "x", "y", "z");
         int rows = DatabaseHelpers.GetIntOpt(root, "rows") ?? 0;
         int cols = DatabaseHelpers.GetIntOpt(root, "cols") ?? 0;
@@ -464,96 +548,81 @@ public static class DraftingService
             throw new AcadGatewayException("bad_argument", $"Total rows including title/headers cannot exceed {SecurityPolicy.MaxTableRows}.");
         }
 
-        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
-        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
-
-        return Acad.Write(ctx =>
+        BlockTableRecord space = DatabaseHelpers.OpenSpace(db, tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
+        var table = new Table();
+        try
         {
-            BlockTableRecord space = DatabaseHelpers.OpenSpace(ctx.Db, ctx.Tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
-            var table = new Table();
-            try
+            table.SetDatabaseDefaults(db);
+            table.TableStyle = db.Tablestyle;
+            table.SetSize(totalRows, cols);
+            if (!hasTitle && cols > 1 && table.Cells[0, 0].IsMerged == true)
             {
-                table.SetDatabaseDefaults(ctx.Db);
-                table.TableStyle = ctx.Db.Tablestyle;
-                table.SetSize(totalRows, cols);
-                if (!hasTitle && cols > 1 && table.Cells[0, 0].IsMerged == true)
-                {
-                    table.UnmergeCells(table.Cells[0, 0].GetMergeRange());
-                }
-
-                int styleRow = 0;
-                if (hasTitle)
-                {
-                    table.Rows[styleRow++].Style = "Title";
-                }
-
-                if (headers is not null)
-                {
-                    table.Rows[styleRow++].Style = "Header";
-                }
-
-                while (styleRow < totalRows)
-                {
-                    table.Rows[styleRow++].Style = "Data";
-                }
-
-                table.Position = position;
-                table.SetRowHeight(rowHeight);
-                table.SetColumnWidth(colWidth);
-
-                int rowIdx = 0;
-                if (hasTitle)
-                {
-                    table.Cells[rowIdx, 0].TextString = title!.Trim();
-                    table.Cells[rowIdx, 0].TextHeight = titleTextHeight;
-                    rowIdx++;
-                }
-
-                if (headers is not null)
-                {
-                    for (int c = 0; c < Math.Min(cols, headers.Count); c++)
-                    {
-                        table.Cells[rowIdx, c].TextString = headers[c];
-                        table.Cells[rowIdx, c].TextHeight = textHeight;
-                    }
-
-                    rowIdx++;
-                }
-
-                if (cells is not null)
-                {
-                    for (int r = 0; r < Math.Min(rows, cells.Count); r++)
-                    {
-                        List<string> rowCells = cells[r];
-                        for (int c = 0; c < Math.Min(cols, rowCells.Count); c++)
-                        {
-                            table.Cells[rowIdx + r, c].TextString = rowCells[c];
-                            table.Cells[rowIdx + r, c].TextHeight = textHeight;
-                        }
-                    }
-                }
-
-                DatabaseHelpers.ValidateAndApplyEntityProperties(table, ctx.Db, ctx.Tr, root);
-                table.GenerateLayout();
-            }
-            catch
-            {
-                table.Dispose();
-                throw;
+                table.UnmergeCells(table.Cells[0, 0].GetMergeRange());
             }
 
-            ObjectId id = DatabaseHelpers.AppendEntity(space, ctx.Tr, table);
-            return JsonSerializer.Serialize(new
+            int styleRow = 0;
+            if (hasTitle)
             {
-                status = "success",
-                ok = true,
-                handle = id.Handle.ToString(),
-                rows = totalRows,
-                cols,
-                document = ctx.Doc.Name,
-                revision = ctx.Session.Revision,
-            }, GatewayProtocol.WireJsonOptions);
-        }, documentName: documentName, expectedRevision: expectedRevision);
+                table.Rows[styleRow++].Style = "Title";
+            }
+
+            if (headers is not null)
+            {
+                table.Rows[styleRow++].Style = "Header";
+            }
+
+            while (styleRow < totalRows)
+            {
+                table.Rows[styleRow++].Style = "Data";
+            }
+
+            table.Position = position;
+            table.SetRowHeight(rowHeight);
+            table.SetColumnWidth(colWidth);
+
+            int rowIdx = 0;
+            if (hasTitle)
+            {
+                table.Cells[rowIdx, 0].TextString = title!.Trim();
+                table.Cells[rowIdx, 0].TextHeight = titleTextHeight;
+                rowIdx++;
+            }
+
+            if (headers is not null)
+            {
+                for (int c = 0; c < Math.Min(cols, headers.Count); c++)
+                {
+                    table.Cells[rowIdx, c].TextString = headers[c];
+                    table.Cells[rowIdx, c].TextHeight = textHeight;
+                }
+
+                rowIdx++;
+            }
+
+            if (cells is not null)
+            {
+                for (int r = 0; r < Math.Min(rows, cells.Count); r++)
+                {
+                    List<string> rowCells = cells[r];
+                    for (int c = 0; c < Math.Min(cols, rowCells.Count); c++)
+                    {
+                        table.Cells[rowIdx + r, c].TextString = rowCells[c];
+                        table.Cells[rowIdx + r, c].TextHeight = textHeight;
+                    }
+                }
+            }
+
+            DatabaseHelpers.ValidateAndApplyEntityProperties(table, db, tr, root, fallbackLayer);
+            table.GenerateLayout();
+        }
+        catch
+        {
+            table.Dispose();
+            throw;
+        }
+
+        ObjectId id = DatabaseHelpers.AppendEntity(space, tr, table);
+        return new TableCreationResult(id.Handle.ToString(), totalRows, cols);
     }
 
     private static Point3d ComputeMidpoint(Point3d p1, Point3d p2, double offsetY)

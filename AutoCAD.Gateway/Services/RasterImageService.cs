@@ -21,10 +21,31 @@ public static class RasterImageService
         double Width,
         double Height);
 
-    /// <summary>Attaches and places a raster image entity in ModelSpace or a PaperSpace layout inside one transaction.</summary>
-    public static Task<string> InsertRasterImageAsync(string body)
+    internal readonly record struct ValidatedRasterRequest(
+        string NormPath,
+        Point3d Position,
+        double? Width,
+        double? Height,
+        double Scale,
+        double RotationDeg,
+        int ImageFrame,
+        string CanonicalSpace,
+        string? LayoutName);
+
+    internal readonly record struct RasterInsertionResult(
+        string Handle,
+        string ImageDefHandle,
+        string FilePath,
+        double Width,
+        double Height,
+        double Rotation,
+        int ImageFrame,
+        string Layer,
+        string Space,
+        string? Layout);
+
+    internal static ValidatedRasterRequest ValidateRasterImageRequest(JsonElement root)
     {
-        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
         string rawPath = DatabaseHelpers.GetStringOpt(root, "file_path")
             ?? DatabaseHelpers.GetStringOpt(root, "image_path")
             ?? throw new AcadGatewayException("bad_argument", "'file_path' (or 'image_path') is required.");
@@ -78,45 +99,89 @@ public static class RasterImageService
             throw new AcadGatewayException("bad_argument", layoutErr ?? "'layout_name' must be a valid PaperSpace layout name.");
         }
 
+        return new ValidatedRasterRequest(
+            normPath,
+            position,
+            width,
+            height,
+            scale,
+            rotationDeg,
+            imageFrame,
+            canonicalSpace,
+            layoutName?.Trim());
+    }
+
+    internal static RasterInsertionResult InsertRasterImageInTransaction(
+        Autodesk.AutoCAD.ApplicationServices.Document doc,
+        Database db,
+        Transaction tr,
+        ValidatedRasterRequest req,
+        JsonElement root,
+        string? fallbackLayer = null)
+    {
+        BlockTableRecord targetSpace = req.CanonicalSpace == "paper" && !string.IsNullOrWhiteSpace(req.LayoutName)
+            ? (BlockTableRecord)tr.GetObject(
+                DatabaseHelpers.ResolvePaperSpaceId(db, tr, req.LayoutName),
+                OpenMode.ForWrite)
+            : DatabaseHelpers.OpenSpace(db, tr, req.CanonicalSpace, OpenMode.ForWrite);
+
+        string? explicitLayer = string.IsNullOrWhiteSpace(DatabaseHelpers.GetStringOpt(root, "layer"))
+            ? fallbackLayer
+            : null;
+
+        RasterAttachmentResult placed = AttachRasterImageInTransaction(
+            doc,
+            db,
+            tr,
+            targetSpace,
+            req.NormPath,
+            req.Position,
+            req.Width,
+            req.Height,
+            req.Scale,
+            req.RotationDeg,
+            req.ImageFrame,
+            root,
+            explicitLayer);
+
+        return new RasterInsertionResult(
+            placed.Raster.ObjectId.Handle.ToString(),
+            placed.ImageDefId.Handle.ToString(),
+            req.NormPath,
+            Math.Round(placed.Width, 4),
+            Math.Round(placed.Height, 4),
+            req.RotationDeg,
+            req.ImageFrame,
+            placed.Raster.Layer,
+            req.CanonicalSpace,
+            req.LayoutName);
+    }
+
+    /// <summary>Attaches and places a raster image entity in ModelSpace or a PaperSpace layout inside one transaction.</summary>
+    public static Task<string> InsertRasterImageAsync(string body)
+    {
+        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        ValidatedRasterRequest req = ValidateRasterImageRequest(root);
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
         return Acad.Write(ctx =>
         {
-            BlockTableRecord targetSpace = canonicalSpace == "paper" && !string.IsNullOrWhiteSpace(layoutName)
-                ? (BlockTableRecord)ctx.Tr.GetObject(
-                    DatabaseHelpers.ResolvePaperSpaceId(ctx.Db, ctx.Tr, layoutName),
-                    OpenMode.ForWrite)
-                : DatabaseHelpers.OpenSpace(ctx.Db, ctx.Tr, canonicalSpace, OpenMode.ForWrite);
-
-            RasterAttachmentResult placed = AttachRasterImageInTransaction(
-                ctx.Doc,
-                ctx.Db,
-                ctx.Tr,
-                targetSpace,
-                normPath,
-                position,
-                width,
-                height,
-                scale,
-                rotationDeg,
-                imageFrame,
-                root);
-
+            RasterInsertionResult placed = InsertRasterImageInTransaction(ctx.Doc, ctx.Db, ctx.Tr, req, root);
             return JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
-                handle = placed.Raster.ObjectId.Handle.ToString(),
-                image_def_handle = placed.ImageDefId.Handle.ToString(),
-                file_path = normPath,
-                width = Math.Round(placed.Width, 4),
-                height = Math.Round(placed.Height, 4),
-                rotation = rotationDeg,
-                image_frame = imageFrame,
-                layer = placed.Raster.Layer,
-                space = canonicalSpace,
-                layout = layoutName?.Trim(),
+                handle = placed.Handle,
+                image_def_handle = placed.ImageDefHandle,
+                file_path = placed.FilePath,
+                width = placed.Width,
+                height = placed.Height,
+                rotation = placed.Rotation,
+                image_frame = placed.ImageFrame,
+                layer = placed.Layer,
+                space = placed.Space,
+                layout = placed.Layout,
                 document = ctx.Doc.Name,
                 revision = ctx.Session.Revision,
             }, GatewayProtocol.WireJsonOptions);

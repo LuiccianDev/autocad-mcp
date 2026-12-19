@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -166,5 +167,124 @@ public sealed class DocumentTools
 
         string payload = JsonSerializer.Serialize(new { name = name.Trim(), value = value ?? string.Empty, document });
         return _gatewayClient.PostJsonAsync("sysvar", payload);
+    }
+
+    /// <summary>Reads up to 500 AutoCAD system variables in a single Gateway request.</summary>
+    /// <param name="names">Comma-separated list or JSON array of AutoCAD system variable names.</param>
+    /// <returns>Asynchronous task returning system variable values JSON.</returns>
+    [McpServerTool(Name = "get_system_variables_batch")]
+    [Description("Read up to 500 AutoCAD system variables in one call (blocks security-sensitive variables).")]
+    public Task<string> GetSystemVariablesBatch(
+        [CompoundParam(StructuredJson = StructuredJsonKind.Array)] string names)
+    {
+        if (!CadFormat.TryParseStringList(names, out string[]? parsedNames, out string? namesErr) ||
+            parsedNames is null ||
+            parsedNames.Length == 0)
+        {
+            return Task.FromResult(CadFormat.Error(namesErr ?? "'names' must contain between 1 and 500 system variable names."));
+        }
+
+        if (parsedNames.Length > SecurityPolicy.MaxBatchOperations)
+        {
+            return Task.FromResult(CadFormat.Error($"'names' cannot exceed {SecurityPolicy.MaxBatchOperations} items (got {parsedNames.Length})."));
+        }
+
+        var cleaned = new List<string>(parsedNames.Length);
+        foreach (string rawName in parsedNames)
+        {
+            string trimmed = rawName.Trim();
+            if (!SecurityPolicy.IsValidSymbolName(trimmed))
+            {
+                return Task.FromResult(CadFormat.Error($"Invalid system variable name '{rawName}'."));
+            }
+
+            if (SecurityPolicy.IsBlockedSystemVariable(trimmed))
+            {
+                return Task.FromResult(CadFormat.Error($"Access to security-sensitive system variable '{trimmed}' is blocked."));
+            }
+
+            cleaned.Add(trimmed);
+        }
+
+        string payload = JsonSerializer.Serialize(new { names = cleaned });
+        return _gatewayClient.PostJsonAsync("sysvar/batch", payload);
+    }
+
+    /// <summary>Sets up to 500 AutoCAD system variables in one call with optional UCS reset and rollback on error.</summary>
+    /// <param name="variablesJson">JSON object mapping system variable names to scalar values.</param>
+    /// <param name="resetUcs">When true, resets the active editor UCS to World (Matrix3d.Identity).</param>
+    /// <param name="rollbackOnError">When true, restores prior system variable values and UCS if any assignment fails.</param>
+    /// <param name="document">Optional target open drawing name or session ID.</param>
+    /// <returns>Asynchronous task returning batch update results JSON.</returns>
+    [McpServerTool(Name = "set_system_variables_batch")]
+    [Description("Set up to 500 AutoCAD system variables in one call with optional UCS reset and atomic rollback on error.")]
+    public Task<string> SetSystemVariablesBatch(
+        [CompoundParam("variables", StructuredJson = StructuredJsonKind.Object)] string variablesJson,
+        bool resetUcs = false,
+        bool rollbackOnError = true,
+        string? document = null)
+    {
+        if (string.IsNullOrWhiteSpace(variablesJson))
+        {
+            return Task.FromResult(CadFormat.Error("'variablesJson' cannot be empty."));
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(variablesJson);
+        }
+        catch (JsonException ex)
+        {
+            return Task.FromResult(CadFormat.Error($"Invalid JSON in 'variablesJson': {ex.Message}"));
+        }
+
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return Task.FromResult(CadFormat.Error("'variablesJson' must be a JSON object of {name: value}."));
+            }
+
+            int count = 0;
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                count++;
+                if (count > SecurityPolicy.MaxBatchOperations)
+                {
+                    return Task.FromResult(CadFormat.Error($"'variablesJson' cannot exceed {SecurityPolicy.MaxBatchOperations} items."));
+                }
+
+                string trimmed = prop.Name.Trim();
+                if (!SecurityPolicy.IsValidSymbolName(trimmed))
+                {
+                    return Task.FromResult(CadFormat.Error($"Invalid system variable name '{prop.Name}'."));
+                }
+
+                if (SecurityPolicy.IsBlockedSystemVariable(trimmed))
+                {
+                    return Task.FromResult(CadFormat.Error($"Modifying security-sensitive system variable '{trimmed}' is blocked."));
+                }
+
+                if (prop.Value.ValueKind == JsonValueKind.Null)
+                {
+                    return Task.FromResult(CadFormat.Error($"Value for system variable '{trimmed}' cannot be null."));
+                }
+            }
+
+            if (count == 0)
+            {
+                return Task.FromResult(CadFormat.Error("'variablesJson' must be a non-empty JSON object of {name: value}."));
+            }
+
+            string payload = JsonSerializer.Serialize(new
+            {
+                variables = doc.RootElement,
+                reset_ucs = resetUcs,
+                rollback_on_error = rollbackOnError,
+                document,
+            });
+            return _gatewayClient.PostJsonAsync("sysvar/batch", payload);
+        }
     }
 }

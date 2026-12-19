@@ -75,6 +75,17 @@ async def get_entity(handle: str, document: str | None = None) -> str:
     return await runtime.gateway.post_json("entities/get", {"handle": handle.strip(), "document": document})
 
 
+@domain.tool(name="get_entities_batch")
+async def get_entities_batch(handles: list[str] | str, document: str | None = None) -> str:
+    """Inspect up to 500 entities by hexadecimal handle inside a single read-only transaction."""
+    handle_list, handle_err = parse_valid_handles(handles, required=True)
+    if handle_err or not handle_list:
+        return error_json(handle_err or "'handles' must contain valid non-empty hexadecimal entity handles.")
+    if len(handle_list) > MAX_BATCH_OPERATIONS:
+        return error_json(f"'handles' cannot exceed {MAX_BATCH_OPERATIONS} items (got {len(handle_list)}).")
+    return await runtime.gateway.post_json("entities/get-batch", {"handles": handle_list, "document": document})
+
+
 @domain.tool(name="modify_entity", core=True)
 async def modify_entity(
     handle: str,
@@ -230,7 +241,12 @@ async def execute_native_batch(
     expected_revision: int | None = None,
     document: str | None = None,
 ) -> str:
-    """Execute up to 500 native ObjectARX operations inside a single atomic transaction (one Ctrl+Z undo step)."""
+    """
+    Execute up to 500 native ObjectARX operations inside a single atomic transaction (one Ctrl+Z undo step).
+    Supports geometry creation, modify, transform, delete, create_layer, set_layer_state, create_dimension,
+    create_mleader, create_hatch, create_table, insert_raster_image, set_block_attributes, create_viewport,
+    and set_sysvar.
+    """
     if not is_valid_symbol_name(default_layer):
         return error_json(f"Invalid default layer name: '{default_layer}'.")
 

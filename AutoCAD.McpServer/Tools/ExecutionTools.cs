@@ -256,24 +256,30 @@ public sealed class ExecutionTools
     [Description("Configure AutoCAD drawing environment to METRIC METERS (INSUNITS=4, MEASUREMENT=1, LUNITS=2, LUPREC=3) and calibrate dimension scales.")]
     public async Task<string> ConfigureDrawingUnits()
     {
-        const string script =
-            "_.-SETVAR\nINSUNITS\n4\n" +
-            "_.-SETVAR\nMEASUREMENT\n1\n" +
-            "_.-SETVAR\nLUNITS\n2\n" +
-            "_.-SETVAR\nLUPREC\n3\n" +
-            "_.-SETVAR\nAUNITS\n0\n" +
-            "_.-SETVAR\nANGBASE\n0.0\n" +
-            "_.-SETVAR\nANGDIR\n0\n" +
-            "_.-SETVAR\nDIMTXT\n0.22\n" +
-            "_.-SETVAR\nDIMASZ\n0.18\n" +
-            "_.-SETVAR\nDIMEXE\n0.11\n" +
-            "_.-SETVAR\nDIMEXO\n0.06\n" +
-            "_.-SETVAR\nDIMGAP\n0.08\n" +
-            "_.-SETVAR\nDIMDEC\n2\n" +
-            "_.-SETVAR\nDIMTAD\n1\n" +
-            "_.UCS\nW\n";
+        string payload = JsonSerializer.Serialize(new
+        {
+            variables = new System.Collections.Generic.Dictionary<string, object>
+            {
+                ["INSUNITS"] = 4,
+                ["MEASUREMENT"] = 1,
+                ["LUNITS"] = 2,
+                ["LUPREC"] = 3,
+                ["AUNITS"] = 0,
+                ["ANGBASE"] = 0.0,
+                ["ANGDIR"] = 0,
+                ["DIMTXT"] = 0.22,
+                ["DIMASZ"] = 0.18,
+                ["DIMEXE"] = 0.11,
+                ["DIMEXO"] = 0.06,
+                ["DIMGAP"] = 0.08,
+                ["DIMDEC"] = 2,
+                ["DIMTAD"] = 1,
+            },
+            reset_ucs = true,
+            rollback_on_error = true,
+        });
 
-        return await _gatewayClient.ExecuteCommandAsync(script);
+        return await _gatewayClient.PostJsonAsync("sysvar/batch", payload);
     }
 
     /// <summary>Alias for ping_gateway.</summary>

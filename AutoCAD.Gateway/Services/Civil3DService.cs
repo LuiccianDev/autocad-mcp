@@ -283,6 +283,238 @@ public sealed class Civil3DService : ICivil3DService
         });
 
     /// <inheritdoc/>
+    public Task<string> QueryBatchAsync(string body)
+    {
+        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        if (!root.TryGetProperty("queries", out JsonElement queriesEl) || queriesEl.ValueKind != JsonValueKind.Array)
+        {
+            throw new AcadGatewayException("bad_argument", "'queries' must be an array of Civil 3D query objects.");
+        }
+
+        int count = queriesEl.GetArrayLength();
+        if (count == 0 || count > SecurityPolicy.MaxBatchOperations)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"'queries' must contain between 1 and {SecurityPolicy.MaxBatchOperations} items (got {count}).");
+        }
+
+        string? defaultSurface = DatabaseHelpers.GetStringOpt(root, "surface")
+            ?? DatabaseHelpers.GetStringOpt(root, "surface_name");
+        string? defaultAlignment = DatabaseHelpers.GetStringOpt(root, "alignment")
+            ?? DatabaseHelpers.GetStringOpt(root, "alignment_name");
+
+        var querySpecs = new List<JsonElement>(count);
+        foreach (JsonElement qEl in queriesEl.EnumerateArray())
+        {
+            querySpecs.Add(qEl.Clone());
+        }
+
+        return Acad.Read(ctx =>
+        {
+            var surfaceCache = new Dictionary<string, CivilDb.Surface?>(StringComparer.OrdinalIgnoreCase);
+            var alignmentCache = new Dictionary<string, CivilDb.Alignment?>(StringComparer.OrdinalIgnoreCase);
+
+            CivilDb.Surface ResolveSurface(string? name)
+            {
+                string key = string.IsNullOrWhiteSpace(name) ? string.Empty : name.Trim();
+                if (!surfaceCache.TryGetValue(key, out CivilDb.Surface? surface))
+                {
+                    surface = FindSurface(ctx.Tr, key.Length == 0 ? null : key);
+                    surfaceCache[key] = surface;
+                }
+
+                return surface ?? throw new AcadGatewayException("not_found", "Surface not found.");
+            }
+
+            CivilDb.Alignment ResolveAlignment(string? name)
+            {
+                string key = string.IsNullOrWhiteSpace(name) ? string.Empty : name.Trim();
+                if (!alignmentCache.TryGetValue(key, out CivilDb.Alignment? alignment))
+                {
+                    alignment = FindAlignment(ctx.Tr, key.Length == 0 ? null : key);
+                    alignmentCache[key] = alignment;
+                }
+
+                return alignment ?? throw new AcadGatewayException("not_found", "Alignment not found.");
+            }
+
+            var results = new List<object>(count);
+            int succeeded = 0;
+            int failed = 0;
+
+            for (int i = 0; i < querySpecs.Count; i++)
+            {
+                JsonElement qSpec = querySpecs[i];
+                if (qSpec.ValueKind != JsonValueKind.Object)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        ok = false,
+                        error_code = "bad_argument",
+                        error = "Query item must be a JSON object.",
+                    });
+                    continue;
+                }
+
+                string queryType = (DatabaseHelpers.GetStringOpt(qSpec, "type")
+                    ?? DatabaseHelpers.GetStringOpt(qSpec, "op")
+                    ?? string.Empty).Trim().ToLowerInvariant();
+
+                try
+                {
+                    switch (queryType)
+                    {
+                        case "elevation":
+                        {
+                            double x = DatabaseHelpers.GetRequiredFiniteDouble(qSpec, "x");
+                            double y = DatabaseHelpers.GetRequiredFiniteDouble(qSpec, "y");
+                            string? surfaceName = DatabaseHelpers.GetStringOpt(qSpec, "surface")
+                                ?? DatabaseHelpers.GetStringOpt(qSpec, "surface_name")
+                                ?? defaultSurface;
+                            CivilDb.Surface surface = ResolveSurface(surfaceName);
+                            double z;
+                            try
+                            {
+                                z = surface.FindElevationAtXY(x, y);
+                            }
+                            catch (Autodesk.AutoCAD.Runtime.Exception ex)
+                            {
+                                throw new AcadGatewayException("bad_argument", $"Point ({x}, {y}) is outside surface '{surface.Name}': {ex.Message}");
+                            }
+
+                            if (!double.IsFinite(z))
+                            {
+                                throw new AcadGatewayException("bad_argument", $"Point ({x}, {y}) yielded non-finite elevation on surface '{surface.Name}'.");
+                            }
+
+                            succeeded++;
+                            results.Add(new
+                            {
+                                index = i,
+                                ok = true,
+                                type = "elevation",
+                                surface = surface.Name,
+                                x,
+                                y,
+                                elevation = z,
+                            });
+                            break;
+                        }
+
+                        case "station_offset":
+                        {
+                            double x = DatabaseHelpers.GetRequiredFiniteDouble(qSpec, "x");
+                            double y = DatabaseHelpers.GetRequiredFiniteDouble(qSpec, "y");
+                            string? alignmentName = DatabaseHelpers.GetStringOpt(qSpec, "alignment")
+                                ?? DatabaseHelpers.GetStringOpt(qSpec, "alignment_name")
+                                ?? defaultAlignment;
+                            CivilDb.Alignment al = ResolveAlignment(alignmentName);
+                            double station = 0, offset = 0;
+                            try
+                            {
+                                al.StationOffset(x, y, ref station, ref offset);
+                            }
+                            catch (Autodesk.AutoCAD.Runtime.Exception ex)
+                            {
+                                throw new AcadGatewayException("bad_argument", $"Point ({x}, {y}) does not project onto '{al.Name}': {ex.Message}");
+                            }
+
+                            succeeded++;
+                            results.Add(new
+                            {
+                                index = i,
+                                ok = true,
+                                type = "station_offset",
+                                alignment = al.Name,
+                                x,
+                                y,
+                                station,
+                                stake = AlignmentGeometry.FormatStation(station),
+                                offset,
+                            });
+                            break;
+                        }
+
+                        case "point_at_station":
+                        {
+                            double station = DatabaseHelpers.GetRequiredFiniteDouble(qSpec, "station");
+                            double offset = DatabaseHelpers.GetFiniteDoubleOpt(qSpec, "offset") ?? 0.0;
+                            string? alignmentName = DatabaseHelpers.GetStringOpt(qSpec, "alignment")
+                                ?? DatabaseHelpers.GetStringOpt(qSpec, "alignment_name")
+                                ?? defaultAlignment;
+                            CivilDb.Alignment al = ResolveAlignment(alignmentName);
+                            if (station < al.StartingStation - 1e-6 || station > al.EndingStation + 1e-6)
+                            {
+                                throw new AcadGatewayException("bad_argument", $"Station {station} is out of range [{al.StartingStation}, {al.EndingStation}].");
+                            }
+
+                            double clampedStation = Math.Clamp(station, al.StartingStation, al.EndingStation);
+                            double x = 0, y = 0;
+                            al.PointLocation(clampedStation, offset, ref x, ref y);
+                            succeeded++;
+                            results.Add(new
+                            {
+                                index = i,
+                                ok = true,
+                                type = "point_at_station",
+                                alignment = al.Name,
+                                station = clampedStation,
+                                offset,
+                                x,
+                                y,
+                            });
+                            break;
+                        }
+
+                        default:
+                            throw new AcadGatewayException(
+                                "bad_argument",
+                                $"Unsupported Civil 3D batch query type '{queryType}'. Expected: elevation, station_offset, or point_at_station.");
+                    }
+                }
+                catch (AcadGatewayException ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        ok = false,
+                        type = queryType,
+                        error_code = ex.Code,
+                        error = ex.Message,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        ok = false,
+                        type = queryType,
+                        error_code = "autocad_error",
+                        error = ex.Message,
+                    });
+                }
+            }
+
+            string status = failed == 0 ? "success" : (succeeded == 0 ? "error" : "partial_error");
+            return JsonSerializer.Serialize(new
+            {
+                status,
+                ok = failed == 0,
+                count,
+                succeeded,
+                failed,
+                results,
+            }, GatewayProtocol.WireJsonOptions);
+        });
+    }
+
+    /// <inheritdoc/>
     public Task<string> CreateAlignmentAsync(CreateAlignmentRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);

@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
+using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace AutoCAD.Gateway.Services;
 
@@ -113,62 +114,131 @@ public static class EntityService
             throw new AcadGatewayException("bad_argument", $"Invalid default layer name '{defaultLayer}'.");
         }
 
+        Dictionary<int, (RasterImageService.ValidatedRasterRequest? Req, AcadGatewayException? Err)>? preValidatedRasters = null;
+        int preIndex = 0;
+        foreach (JsonElement opSpec in opsEl.EnumerateArray())
+        {
+            if (opSpec.ValueKind == JsonValueKind.Object)
+            {
+                string preOp = ResolveBatchOpName(opSpec);
+                if (preOp == "insert_raster_image")
+                {
+                    preValidatedRasters ??= new Dictionary<int, (RasterImageService.ValidatedRasterRequest?, AcadGatewayException?)>();
+                    try
+                    {
+                        RasterImageService.ValidatedRasterRequest req = RasterImageService.ValidateRasterImageRequest(opSpec);
+                        preValidatedRasters[preIndex] = (req, null);
+                    }
+                    catch (AcadGatewayException ex)
+                    {
+                        if (rollbackOnError)
+                        {
+                            throw;
+                        }
+
+                        preValidatedRasters[preIndex] = (null, ex);
+                    }
+                }
+            }
+
+            preIndex++;
+        }
+
         return Acad.Write(ctx =>
         {
             var results = new List<object>(count);
             var handles = new List<string>();
+            var sysVarSnapshots = rollbackOnError ? new List<DocumentControlService.SysVarSnapshot>() : null;
+            bool anyViewportCreated = false;
             int succeeded = 0;
             int failed = 0;
             int index = 0;
 
-            foreach (JsonElement opSpec in opsEl.EnumerateArray())
+            try
             {
-                if (opSpec.ValueKind != JsonValueKind.Object)
+                foreach (JsonElement opSpec in opsEl.EnumerateArray())
                 {
-                    if (rollbackOnError)
+                    if (opSpec.ValueKind != JsonValueKind.Object)
                     {
-                        throw new AcadGatewayException("bad_argument", $"Operation at index {index} must be a JSON object.");
+                        if (rollbackOnError)
+                        {
+                            throw new AcadGatewayException("bad_argument", $"Operation at index {index} must be a JSON object.");
+                        }
+
+                        failed++;
+                        results.Add(new { index, ok = false, error_code = "bad_argument", error = "Operation must be a JSON object." });
+                        index++;
+                        continue;
                     }
 
-                    failed++;
-                    results.Add(new { index, ok = false, error_code = "bad_argument", error = "Operation must be a JSON object." });
-                    index++;
-                    continue;
-                }
-
-                if (rollbackOnError)
-                {
-                    object opResult = ExecuteBatchItem(ctx.Db, ctx.Tr, opSpec, defaultLayer, handles);
-                    succeeded++;
-                    results.Add(new { index, ok = true, result = opResult });
-                }
-                else
-                {
-                    using Transaction subTr = ctx.Db.TransactionManager.StartTransaction();
-                    try
+                    if (rollbackOnError)
                     {
-                        object opResult = ExecuteBatchItem(ctx.Db, subTr, opSpec, defaultLayer, handles);
-                        subTr.Commit();
+                        object opResult = ExecuteBatchItem(
+                            ctx.Doc,
+                            ctx.Db,
+                            ctx.Tr,
+                            opSpec,
+                            index,
+                            defaultLayer,
+                            handles,
+                            preValidatedRasters,
+                            sysVarSnapshots,
+                            ref anyViewportCreated);
                         succeeded++;
                         results.Add(new { index, ok = true, result = opResult });
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        subTr.Abort();
-                        failed++;
-                        string errCode = ex is AcadGatewayException age ? age.Code : "autocad_error";
-                        results.Add(new { index, ok = false, error_code = errCode, error = ex.Message });
+                        using Transaction subTr = ctx.Db.TransactionManager.StartTransaction();
+                        try
+                        {
+                            object opResult = ExecuteBatchItem(
+                                ctx.Doc,
+                                ctx.Db,
+                                subTr,
+                                opSpec,
+                                index,
+                                defaultLayer,
+                                handles,
+                                preValidatedRasters,
+                                null,
+                                ref anyViewportCreated);
+                            subTr.Commit();
+                            succeeded++;
+                            results.Add(new { index, ok = true, result = opResult });
+                        }
+                        catch (Exception ex)
+                        {
+                            subTr.Abort();
+                            failed++;
+                            string errCode = ex is AcadGatewayException age ? age.Code : "autocad_error";
+                            results.Add(new { index, ok = false, error_code = errCode, error = ex.Message });
+                        }
                     }
-                }
 
-                if (handles.Count > SecurityPolicy.MaxGeometryVertices)
+                    if (handles.Count > SecurityPolicy.MaxGeometryVertices)
+                    {
+                        throw new AcadGatewayException(
+                            "bad_argument",
+                            $"Batch operations exceeded cumulative limit of {SecurityPolicy.MaxGeometryVertices} handles.");
+                    }
+
+                    index++;
+                }
+            }
+            catch
+            {
+                if (sysVarSnapshots is { Count: > 0 })
                 {
-                    throw new AcadGatewayException(
-                        "bad_argument",
-                        $"Batch operations exceeded cumulative limit of {SecurityPolicy.MaxGeometryVertices} handles.");
+                    DocumentControlService.RestoreSystemVariables(sysVarSnapshots);
                 }
 
-                index++;
+                throw;
+            }
+
+            if (anyViewportCreated && ReferenceEquals(ctx.Doc, AcApp.DocumentManager.MdiActiveDocument))
+            {
+                ctx.Doc.Editor.Regen();
             }
 
             string status = failed == 0 ? "success" : (succeeded == 0 ? "error" : "partial_error");
@@ -201,17 +271,25 @@ public static class EntityService
         BlockTableRecord? targetSpace = null) =>
         EntityBuilder.CreateEntityInTransaction(db, tr, spec, explicitType, fallbackLayer, targetSpace);
 
-    private static object ExecuteBatchItem(
-        Database db,
-        Transaction tr,
-        JsonElement opSpec,
-        string defaultLayer,
-        List<string> createdOrAffectedHandles)
-    {
-        string rawOp = (DatabaseHelpers.GetStringOpt(opSpec, "op")
+    private static string ResolveBatchOpName(JsonElement opSpec) =>
+        (DatabaseHelpers.GetStringOpt(opSpec, "op")
             ?? DatabaseHelpers.GetStringOpt(opSpec, "operation")
             ?? DatabaseHelpers.GetStringOpt(opSpec, "type")
             ?? string.Empty).Trim().ToLowerInvariant();
+
+    private static object ExecuteBatchItem(
+        Autodesk.AutoCAD.ApplicationServices.Document doc,
+        Database db,
+        Transaction tr,
+        JsonElement opSpec,
+        int itemIndex,
+        string defaultLayer,
+        List<string> createdOrAffectedHandles,
+        Dictionary<int, (RasterImageService.ValidatedRasterRequest? Req, AcadGatewayException? Err)>? preValidatedRasters,
+        List<DocumentControlService.SysVarSnapshot>? sysVarSnapshots,
+        ref bool anyViewportCreated)
+    {
+        string rawOp = ResolveBatchOpName(opSpec);
 
         switch (rawOp)
         {
@@ -251,6 +329,140 @@ public static class EntityService
                 var deleted = EntityTransformer.DeleteEntitiesInTransaction(db, tr, opSpec);
                 createdOrAffectedHandles.AddRange(deleted);
                 return new { op = "delete", handles = deleted };
+            }
+
+            case "create_dimension":
+            {
+                DraftingService.DimensionCreationResult dimRes = DraftingService.CreateDimensionInTransaction(db, tr, opSpec, defaultLayer);
+                createdOrAffectedHandles.Add(dimRes.Handle);
+                return new
+                {
+                    op = "create_dimension",
+                    handle = dimRes.Handle,
+                    type = dimRes.DimType,
+                    space = dimRes.Space,
+                    dim_style = dimRes.DimStyle,
+                };
+            }
+
+            case "create_mleader":
+            {
+                string mlHandle = DraftingService.CreateMLeaderInTransaction(db, tr, opSpec, defaultLayer);
+                createdOrAffectedHandles.Add(mlHandle);
+                return new { op = "create_mleader", handle = mlHandle };
+            }
+
+            case "create_hatch":
+            {
+                DraftingService.HatchCreationResult hatchRes = DraftingService.CreateHatchInTransaction(db, tr, opSpec, defaultLayer);
+                createdOrAffectedHandles.Add(hatchRes.Handle);
+                return new
+                {
+                    op = "create_hatch",
+                    handle = hatchRes.Handle,
+                    pattern = hatchRes.Pattern,
+                    associative = hatchRes.Associative,
+                };
+            }
+
+            case "create_table":
+            {
+                DraftingService.TableCreationResult tableRes = DraftingService.CreateTableInTransaction(db, tr, opSpec, defaultLayer);
+                createdOrAffectedHandles.Add(tableRes.Handle);
+                return new
+                {
+                    op = "create_table",
+                    handle = tableRes.Handle,
+                    rows = tableRes.TotalRows,
+                    cols = tableRes.Cols,
+                };
+            }
+
+            case "insert_raster_image":
+            {
+                if (preValidatedRasters is null || !preValidatedRasters.TryGetValue(itemIndex, out var pre))
+                {
+                    throw new AcadGatewayException("internal_error", $"Missing pre-validated raster image request at index {itemIndex}.");
+                }
+
+                if (pre.Err is not null)
+                {
+                    throw pre.Err;
+                }
+
+                RasterImageService.RasterInsertionResult rasterRes = RasterImageService.InsertRasterImageInTransaction(
+                    doc,
+                    db,
+                    tr,
+                    pre.Req!.Value,
+                    opSpec,
+                    defaultLayer);
+                createdOrAffectedHandles.Add(rasterRes.Handle);
+                return new
+                {
+                    op = "insert_raster_image",
+                    handle = rasterRes.Handle,
+                    image_def_handle = rasterRes.ImageDefHandle,
+                    file_path = rasterRes.FilePath,
+                    width = rasterRes.Width,
+                    height = rasterRes.Height,
+                    layer = rasterRes.Layer,
+                    space = rasterRes.Space,
+                    layout = rasterRes.Layout,
+                };
+            }
+
+            case "set_block_attributes":
+            {
+                BlockService.BlockAttributesWriteResult attrRes = BlockService.SetBlockAttributesInTransaction(db, tr, opSpec);
+                createdOrAffectedHandles.Add(attrRes.Handle);
+                return new
+                {
+                    op = "set_block_attributes",
+                    handle = attrRes.Handle,
+                    updated_tags = attrRes.UpdatedTags,
+                };
+            }
+
+            case "create_viewport":
+            {
+                ViewportService.ViewportCreationResult vpRes = ViewportService.CreateViewportInTransaction(
+                    doc,
+                    db,
+                    tr,
+                    opSpec,
+                    defaultLayer,
+                    deferRegen: true);
+                anyViewportCreated = true;
+                createdOrAffectedHandles.Add(vpRes.Handle);
+                return new
+                {
+                    op = "create_viewport",
+                    handle = vpRes.Handle,
+                    layout = vpRes.Layout,
+                    scale = vpRes.Scale,
+                    custom_scale = vpRes.CustomScale,
+                    locked = vpRes.Locked,
+                };
+            }
+
+            case "set_sysvar":
+            case "set_system_variable":
+            {
+                string svName = DatabaseHelpers.GetRequiredString(opSpec, "name");
+                if (!opSpec.TryGetProperty("value", out JsonElement svValEl))
+                {
+                    throw new AcadGatewayException("bad_argument", "Parameter 'value' is required for 'set_sysvar'.");
+                }
+
+                DocumentControlService.SysVarWriteResult svRes = DocumentControlService.SetSystemVariableOnActiveDoc(doc, svName, svValEl);
+                sysVarSnapshots?.Add(new DocumentControlService.SysVarSnapshot(svRes.Name, svRes.PreviousValue));
+                return new
+                {
+                    op = "set_sysvar",
+                    name = svRes.Name,
+                    value = svRes.NewValue,
+                };
             }
 
             case "create":

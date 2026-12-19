@@ -125,6 +125,7 @@ public sealed class RequestRouter
     {
         add("POST", GatewayRoutes.EntitiesQuery, static async (_, ctx) => (200, await EntityQueryService.QueryAsync(ctx.Body)));
         add("POST", GatewayRoutes.EntitiesGet, static async (_, ctx) => (200, await EntityQueryService.GetAsync(ctx.Body)));
+        add("POST", GatewayRoutes.EntitiesGetBatch, static async (_, ctx) => (200, await EntityQueryService.GetBatchAsync(ctx.Body)));
         add("POST", GatewayRoutes.EntitiesCreate, static async (_, ctx) => (200, await EntityService.CreateAsync(ctx.Body)));
         add("POST", GatewayRoutes.EntitiesModify, static async (_, ctx) => (200, await EntityService.ModifyAsync(ctx.Body)));
         add("POST", GatewayRoutes.EntitiesTransform, static async (_, ctx) => (200, await EntityService.TransformAsync(ctx.Body)));
@@ -152,6 +153,7 @@ public sealed class RequestRouter
             return (200, await BlockService.GetBlockAttributesAsync(handle, document));
         });
         add("POST", GatewayRoutes.BlocksAttributes, static async (_, ctx) => (200, await BlockService.SetBlockAttributesAsync(ctx.Body)));
+        add("POST", GatewayRoutes.BlocksAttributesBatch, static async (_, ctx) => (200, await BlockService.GetBlockAttributesBatchAsync(ctx.Body)));
         add("GET", GatewayRoutes.BlocksXrefs, static async (_, ctx) =>
         {
             ctx.Query.TryGetValue("document", out string? document);
@@ -187,6 +189,7 @@ public sealed class RequestRouter
             return (200, await DocumentControlService.GetSystemVariableAsync(name));
         });
         add("POST", GatewayRoutes.SysVar, static async (_, ctx) => (200, await DocumentControlService.SetSystemVariableAsync(ctx.Body)));
+        add("POST", GatewayRoutes.SysVarBatch, static async (_, ctx) => (200, await DocumentControlService.BatchSystemVariablesAsync(ctx.Body)));
     }
 
     private static void RegisterCivilRoutes(
@@ -271,6 +274,7 @@ public sealed class RequestRouter
             var req = DeserializeOrThrow<CreateSurfaceRequest>(bodyEl);
             return civil.CreateSurfaceAsync(req);
         });
+        RegisterCivil("POST", GatewayRoutes.CivilQueryBatch, static (civil, ctx) => civil.QueryBatchAsync(ctx.Body));
     }
 
     private readonly IAutoCADCommandDispatcher _dispatcher;
