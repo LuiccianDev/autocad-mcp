@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
@@ -101,8 +102,8 @@ public static class PlottingService
                 psOverride.CopyFrom(layout);
 
                 string device = string.IsNullOrWhiteSpace(layout.PlotConfigurationName) ||
-                    string.Equals(layout.PlotConfigurationName, "None", StringComparison.OrdinalIgnoreCase)
-                    ? "DWG To PDF.pc3"
+                    string.Equals(layout.PlotConfigurationName.Trim(), "None", StringComparison.OrdinalIgnoreCase)
+                    ? PlottingPolicy.DefaultPlotDevice
                     : layout.PlotConfigurationName;
                 string style = !string.IsNullOrWhiteSpace(requestedStyle)
                     ? requestedStyle
@@ -121,10 +122,24 @@ public static class PlottingService
                 else
                 {
                     PlotSettingsValidator psv = PlotSettingsValidator.Current;
-                    if (string.Equals(layout.PlotConfigurationName, "None", StringComparison.OrdinalIgnoreCase) ||
+                    if (string.Equals(layout.PlotConfigurationName?.Trim(), "None", StringComparison.OrdinalIgnoreCase) ||
                         string.IsNullOrWhiteSpace(layout.PlotConfigurationName))
                     {
-                        psv.SetPlotConfigurationName(psOverride, device, null);
+                        psv.SetPlotConfigurationName(psOverride, PlottingPolicy.DefaultPlotDevice, null);
+                        psv.RefreshLists(psOverride);
+                    }
+                    else if (!PlottingPolicy.TryResolveInstalledPlotDevice(
+                                 layout.PlotConfigurationName,
+                                 psv.GetPlotDeviceList().Cast<string?>(),
+                                 out string resolvedDevice,
+                                 out string? deviceWarning))
+                    {
+                        if (!string.IsNullOrWhiteSpace(deviceWarning))
+                        {
+                            warnings.Add(deviceWarning);
+                        }
+
+                        psv.SetPlotConfigurationName(psOverride, resolvedDevice, null);
                         psv.RefreshLists(psOverride);
                     }
 

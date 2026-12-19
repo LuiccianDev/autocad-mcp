@@ -9,6 +9,9 @@ namespace AutoCAD.Gateway.Contracts;
 /// </summary>
 public static class PlottingPolicy
 {
+    /// <summary>Default local PDF plotter configuration used as the safe fallback.</summary>
+    public const string DefaultPlotDevice = "DWG To PDF.pc3";
+
     /// <summary>Standard ISO architectural sheet sizes supported for full-bleed PaperSpace page setups.</summary>
     public static readonly HashSet<string> ValidPaperSizes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -72,6 +75,63 @@ public static class PlottingPolicy
         cleanName = trimmed;
         error = null;
         return true;
+    }
+
+    /// <summary>
+    /// Validates <paramref name="requestedDevice"/> with <see cref="SecurityPolicy.IsSafePlotDeviceName"/>
+    /// and matches it case-insensitively against <paramref name="installedDevices"/>.
+    /// Falls back to <see cref="DefaultPlotDevice"/> with a warning when unsafe or unavailable.
+    /// </summary>
+    /// <param name="requestedDevice">Requested or stored plot device name.</param>
+    /// <param name="installedDevices">Installed AutoCAD plotter names from <c>GetPlotDeviceList()</c>.</param>
+    /// <param name="resolvedDevice">Canonical installed plotter name, or <see cref="DefaultPlotDevice"/> on fallback.</param>
+    /// <param name="warning">Warning describing the fallback reason, or <c>null</c> when matched or no warning is needed.</param>
+    /// <returns><c>true</c> when an installed safe device matched; <c>false</c> when falling back to <see cref="DefaultPlotDevice"/>.</returns>
+    public static bool TryResolveInstalledPlotDevice(
+        string? requestedDevice,
+        IEnumerable<string?> installedDevices,
+        out string resolvedDevice,
+        out string? warning)
+    {
+        if (string.IsNullOrWhiteSpace(requestedDevice))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = null;
+            return false;
+        }
+
+        string trimmed = requestedDevice.Trim();
+        if (!SecurityPolicy.IsSafePlotDeviceName(trimmed))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = $"Plot device '{trimmed}' is not a permitted local plotter name; fell back to '{DefaultPlotDevice}'.";
+            return false;
+        }
+
+        if (string.Equals(trimmed, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = $"Plot device '{trimmed}' cannot be used for plotting; fell back to '{DefaultPlotDevice}'.";
+            return false;
+        }
+
+        foreach (string? candidate in installedDevices)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) &&
+                SecurityPolicy.IsSafePlotDeviceName(candidate) &&
+                string.Equals(candidate.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                resolvedDevice = candidate;
+                warning = null;
+                return true;
+            }
+        }
+
+        resolvedDevice = DefaultPlotDevice;
+        warning = string.Equals(trimmed, DefaultPlotDevice, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : $"Plot device '{trimmed}' was not found in installed plotters; fell back to '{DefaultPlotDevice}'.";
+        return false;
     }
 
     /// <summary>

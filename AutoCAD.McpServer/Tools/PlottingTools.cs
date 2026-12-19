@@ -87,9 +87,9 @@ public sealed class PlottingTools
             return CadFormat.Error("'orientation' must be 'landscape' or 'portrait'.");
         }
 
-        if (string.IsNullOrWhiteSpace(plotDevice) || CadFormat.HasControlChars(plotDevice))
+        if (!SecurityPolicy.IsSafePlotDeviceName(plotDevice))
         {
-            return CadFormat.Error("'plotDevice' must be a non-empty plotter configuration name without control characters.");
+            return CadFormat.Error("'plotDevice' must be a safe plotter configuration or local printer name without path separators, UNC prefixes, drive specifiers, or wildcards.");
         }
 
         string payload = JsonSerializer.Serialize(new
