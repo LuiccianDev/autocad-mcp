@@ -282,6 +282,8 @@ async def export_pdf(
     orientation: str | None = None,
     expected_revision: int | None = None,
     document: str | None = None,
+    overwrite: bool = False,
+    create_directories: bool = False,
 ) -> str:
     """Plot and export a PaperSpace layout synchronously to PDF via PlotEngine forcing BACKGROUNDPLOT=0."""
     if not is_safe_layout_name(layout_name, allow_spaces=True):
@@ -312,6 +314,8 @@ async def export_pdf(
         "plot_style": plot_style.strip(),
         "paper_size": clean_paper,
         "orientation": clean_orientation,
+        "overwrite": bool(overwrite),
+        "create_directories": bool(create_directories),
         "expected_revision": expected_revision,
         "document": document,
     }

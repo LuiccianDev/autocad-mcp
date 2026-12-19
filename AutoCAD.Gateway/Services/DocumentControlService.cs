@@ -233,6 +233,7 @@ public static class DocumentControlService
         bool save = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "save") ?? false);
         bool discardChanges = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "discard_changes") ?? false);
         string? saveAsPath = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetStringOpt(root, "save_as") : null;
+        bool overwrite = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "overwrite") ?? false);
 
         if (!string.IsNullOrWhiteSpace(saveAsPath))
         {
@@ -288,6 +289,15 @@ public static class DocumentControlService
                     throw new AcadGatewayException(
                         "bad_argument",
                         $"Unsaved drawing '{closedName}' requires an explicit 'save_as' .dwg path to save before closing.");
+                }
+
+                DatabaseHelpers.EnsureNoReparsePoints(destination);
+
+                if (File.Exists(destination) && !overwrite)
+                {
+                    throw new AcadGatewayException(
+                        "already_exists",
+                        $"File '{destination}' already exists. Pass overwrite=true to replace it.");
                 }
 
                 doc.CloseAndSave(destination);
@@ -593,7 +603,7 @@ public static class DocumentControlService
             }
 
             bool existed = File.Exists(targetPath);
-            if (!isInPlace && existed && !overwrite)
+            if (existed && !overwrite)
             {
                 throw new AcadGatewayException(
                     "already_exists",
@@ -619,8 +629,9 @@ public static class DocumentControlService
                 }
 
                 Directory.CreateDirectory(parent);
-                DatabaseHelpers.EnsureNoReparsePoints(targetPath);
             }
+
+            DatabaseHelpers.EnsureNoReparsePoints(targetPath);
 
             using DocumentLock docLock = doc.LockDocument();
             try

@@ -58,6 +58,13 @@ BLOCKED_SYSTEM_VARIABLES = frozenset({
     "LOGFILENAME",
     "LOGFILEMODE",
     "SAVEFILEPATH",
+    "ACADLSPASDOC",
+    "LISPINIT",
+    "FILEDIA",
+    "CMDDIA",
+    "SCRIPTCALL",
+    "EXPERT",
+    "QAFLAGS",
 })
 
 _RESERVED_DEVICE_NAMES = frozenset({

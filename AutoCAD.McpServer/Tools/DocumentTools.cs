@@ -103,7 +103,8 @@ public sealed class DocumentTools
         string? document = null,
         bool save = false,
         bool discardChanges = false,
-        string? saveAs = null)
+        string? saveAs = null,
+        bool overwrite = false)
     {
         string? validatedSaveAs = null;
         if (!string.IsNullOrWhiteSpace(saveAs))
@@ -122,6 +123,7 @@ public sealed class DocumentTools
             save,
             discard_changes = discardChanges,
             save_as = validatedSaveAs,
+            overwrite,
         });
         return await _gatewayClient.PostJsonAsync("documents/close", payload);
     }
