@@ -724,9 +724,19 @@ internal static class ToolModeTests
         await execTools.LoadLispFile(@"C:\scripts\tunnel.lsp", timeoutMs: 90_000);
         AssertEqual("POST:lisp/load", mockGateway.Calls[^1].Route, "LoadLispFile posts to lisp/load");
         AssertTrue(mockGateway.Calls[^1].Body.Contains("\"timeout_ms\":90000", StringComparison.Ordinal), "LoadLispFile sends timeout_ms");
+        AssertEqual<int?>(90_000, mockGateway.Calls[^1].TimeoutMs, "LoadLispFile propagates explicit timeoutMs to PostJsonAsync");
+
+        await execTools.EvaluateLisp("(+ 1 2)", timeoutMs: 25_000);
+        AssertEqual("POST:lisp/eval", mockGateway.Calls[^1].Route, "EvaluateLisp posts to lisp/eval");
+        AssertEqual<int?>(25_000, mockGateway.Calls[^1].TimeoutMs, "EvaluateLisp propagates explicit timeoutMs to PostJsonAsync");
+
+        await plottingTools.ExportPdf("PLAN A3", @"C:\out\plan.pdf");
+        AssertEqual("POST:plotting/pdf", mockGateway.Calls[^1].Route, "ExportPdf posts to plotting/pdf");
+        AssertEqual<int?>(60_000, mockGateway.Calls[^1].TimeoutMs, "ExportPdf passes 60000 ms timeoutMs to PostJsonAsync");
 
         await execTools.RegenAll();
         AssertEqual("POST:session/regen", mockGateway.Calls[^1].Route, "RegenAll posts to session/regen");
+        AssertEqual<int?>(null, mockGateway.Calls[^1].TimeoutMs, "RegenAll leaves explicit timeoutMs unset");
 
         var layerTools = new LayerTools(mockGateway);
         await layerTools.SetLayerState("AXIS", colorAci: 1, linetype: "DASHED", lineweight: "0.35");

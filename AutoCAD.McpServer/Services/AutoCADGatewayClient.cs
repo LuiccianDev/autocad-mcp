@@ -54,6 +54,20 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         }
     }
 
+    /// <summary>Normalized Gateway routes that receive <see cref="HeavyOperationTimeoutMs"/> by default.</summary>
+    public static IReadOnlySet<string> HeavyEndpoints { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "batch",
+        "plotting/layout",
+        "plotting/page-setup",
+        "plotting/title-block",
+        "plotting/pdf",
+        "documents/open",
+        "documents/new",
+        "documents/save",
+        "lisp/load",
+    };
+
     /// <summary>Computes the effective timeout in milliseconds for an HTTP method and Gateway route.</summary>
     public static long ResolveTimeoutMs(HttpMethod method, string endpoint, int? explicitTimeoutMs = null)
     {
@@ -63,7 +77,7 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         }
 
         string ep = (endpoint ?? string.Empty).Trim('/').Split('?', 2)[0].ToLowerInvariant();
-        if (ep is "batch" or "plotting/layout" or "plotting/page-setup" or "plotting/title-block" or "plotting/pdf" or "documents/open" or "documents/new" or "documents/save" or "documents/purge-audit" or "lisp/load")
+        if (HeavyEndpoints.Contains(ep))
         {
             return HeavyOperationTimeoutMs;
         }

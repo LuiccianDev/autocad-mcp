@@ -232,7 +232,6 @@ class AutoCADGatewayClient:
             "documents/open",
             "documents/new",
             "documents/save",
-            "documents/purge-audit",
             "lisp/load",
         }
     )
