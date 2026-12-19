@@ -47,4 +47,6 @@ internal sealed class CompoundParamAttribute : Attribute
     public StructuredJsonKind StructuredJson { get; set; } = StructuredJsonKind.None;
 
     public bool AcceptScalarAsString { get; set; }
+
+    public bool AcceptBooleanAsString { get; set; }
 }
