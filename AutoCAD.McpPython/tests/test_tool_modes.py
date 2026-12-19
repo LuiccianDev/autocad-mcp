@@ -522,10 +522,12 @@ async def test_gateway_client_pooling_timeouts_and_get_retry(tmp_path: Path, mon
 
     client = AutoCADGatewayClient(port=5055, token="tok-pool", instance_dir=tmp_path)
     assert client.resolve_timeout("GET", "context/info") == 10.0
-    assert client.resolve_timeout("POST", "entities/create") == 30.0
-    assert client.resolve_timeout("POST", "batch") == 60.0
-    assert client.resolve_timeout("POST", "plotting/pdf") == 60.0
-    assert client.resolve_timeout("POST", "batch", explicit_timeout=95.0) == 95.0
+    assert client.resolve_timeout("POST", "entities/create") == 40.0
+    assert client.resolve_timeout("POST", "batch") == 70.0
+    assert client.resolve_timeout("POST", "plotting/pdf") == 70.0
+    assert client.resolve_timeout("POST", "plotting/pdf", explicit_timeout=60.0) == 70.0
+    assert client.resolve_timeout("POST", "lisp/eval", explicit_timeout=15.0) == 40.0
+    assert client.resolve_timeout("POST", "batch", explicit_timeout=95.0) == 105.0
 
     created_clients = 0
     seen_calls: list[tuple[str, str]] = []
@@ -611,3 +613,75 @@ async def test_create_dimension_metric_sizing_validation(monkeypatch: pytest.Mon
     assert captured[0][1]["text_height"] == 0.28
     assert captured[0][1]["arrow_size"] == 0.2
     assert captured[0][1]["dim_scale"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_gateway_client_timeout_error_code_and_lisp_timeout_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from autocad_mcp import runtime
+    from autocad_mcp.client import AutoCADGatewayClient
+    from autocad_mcp.tools.execution import evaluate_lisp, load_lisp_file
+
+    client = AutoCADGatewayClient(port=5055, token="tok-timeout", instance_dir=tmp_path)
+    timeout_exc_by_path = {
+        "/context/info": httpx.ReadTimeout("read timed out"),
+        "/execute": httpx.WriteTimeout("write timed out"),
+        "/plotting/pdf": httpx.PoolTimeout("pool timed out"),
+        "/entities/create": httpx.HTTPError("generic transport failure"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        exc = timeout_exc_by_path[request.url.path]
+        raise exc
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", patched_async_client)
+
+    try:
+        res_get = json.loads(await client.get_context("context/info"))
+        assert res_get["status"] == "error"
+        assert res_get["ok"] is False
+        assert res_get["error"]["code"] == "timeout"
+
+        res_exec = json.loads(await client.execute_command("_.REGEN\n"))
+        assert res_exec["status"] == "error"
+        assert res_exec["ok"] is False
+        assert res_exec["error"]["code"] == "timeout"
+
+        res_post = json.loads(await client.post_json("plotting/pdf", {"output_path": "out.pdf"}, timeout=60.0))
+        assert res_post["status"] == "error"
+        assert res_post["ok"] is False
+        assert res_post["error"]["code"] == "timeout"
+        assert "70s" in res_post["error"]["message"]
+
+        res_other = json.loads(await client.post_json("entities/create", {"type": "line"}))
+        assert res_other["status"] == "error"
+        assert res_other["error"]["code"] == "gateway_error"
+    finally:
+        await client.aclose()
+
+    recorded: list[tuple[str, dict[str, Any], float | None]] = []
+
+    async def fake_post_json(endpoint: str, payload: dict[str, Any], timeout: float | None = None) -> str:
+        recorded.append((endpoint, payload, timeout))
+        return json.dumps({"status": "success", "ok": True})
+
+    monkeypatch.setattr(runtime.gateway, "post_json", fake_post_json)
+
+    await evaluate_lisp("(+ 1 2)", timeout_ms=45_000)
+    assert recorded[-1][0] == "lisp/eval"
+    assert recorded[-1][1]["timeout_ms"] == 45_000
+    assert recorded[-1][2] == 45.0
+
+    await load_lisp_file(r"C:\scripts\sample.lsp", timeout_ms=90_000)
+    assert recorded[-1][0] == "lisp/load"
+    assert recorded[-1][1]["timeout_ms"] == 90_000
+    assert recorded[-1][2] == 90.0

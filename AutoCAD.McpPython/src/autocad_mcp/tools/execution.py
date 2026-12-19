@@ -85,11 +85,10 @@ async def evaluate_lisp(code: str, timeout_ms: int = DEFAULT_LISP_TIMEOUT_MS) ->
     if not code or not code.strip():
         return error_json("AutoLISP code cannot be empty.")
     clamped_timeout = max(MIN_LISP_TIMEOUT_MS, min(MAX_LISP_TIMEOUT_MS, int(timeout_ms)))
-    http_timeout = max(30.0, clamped_timeout / 1000.0 + 15.0)
     return await runtime.gateway.post_json(
         "lisp/eval",
         {"code": code.strip(), "timeout_ms": clamped_timeout},
-        timeout=http_timeout,
+        timeout=clamped_timeout / 1000.0,
     )
 
 
@@ -109,11 +108,10 @@ async def load_lisp_file(
     if not ok:
         return error_json(err or "Invalid LISP file path.", code="invalid_path")
     clamped_timeout = max(MIN_LISP_TIMEOUT_MS, min(MAX_LISP_TIMEOUT_MS, int(timeout_ms)))
-    http_timeout = max(30.0, clamped_timeout / 1000.0 + 15.0)
     return await runtime.gateway.post_json(
         "lisp/load",
         {"file_path": norm_path, "timeout_ms": clamped_timeout},
-        timeout=http_timeout,
+        timeout=clamped_timeout / 1000.0,
     )
 
 
