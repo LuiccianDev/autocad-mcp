@@ -115,7 +115,8 @@ public static class GatewayProtocol
     }
 
     /// <summary>
-    /// Validates that <paramref name="rawUrl"/> is an absolute loopback http or https URI.
+    /// Validates that <paramref name="rawUrl"/> is an absolute IPv4 loopback http or https URI
+    /// (<c>127.0.0.1</c> or <c>localhost</c>) without credentials, query strings, or fragments.
     /// </summary>
     public static bool TryNormalizeHttpUrl(string? rawUrl, out Uri? uri)
     {
@@ -136,7 +137,15 @@ public static class GatewayProtocol
             return false;
         }
 
-        if (!parsed.IsLoopback)
+        if (!string.IsNullOrEmpty(parsed.UserInfo) ||
+            !string.IsNullOrEmpty(parsed.Query) ||
+            !string.IsNullOrEmpty(parsed.Fragment))
+        {
+            return false;
+        }
+
+        if (!string.Equals(parsed.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }

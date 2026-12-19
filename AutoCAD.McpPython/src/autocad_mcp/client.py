@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -31,6 +31,14 @@ if sys.platform == "win32":
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
     _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -89,7 +97,100 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
+_WINDOWS_EPOCH_UTC = datetime(1601, 1, 1, tzinfo=timezone.utc)
+_STALE_PID_GRACE = timedelta(seconds=5)
+
+
+def _filetime_to_utc(high: int, low: int) -> datetime | None:
+    if high < 0 or low < 0:
+        return None
+    ticks = ((high & 0xFFFFFFFF) << 32) | (low & 0xFFFFFFFF)
+    if ticks <= 0:
+        return None
+    try:
+        return _WINDOWS_EPOCH_UTC + timedelta(microseconds=ticks / 10)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_linux_proc_start_time_utc(
+    proc_pid_stat: str,
+    proc_stat: str,
+    clk_tck: int | float,
+) -> datetime | None:
+    if clk_tck <= 0:
+        return None
+    rparen = proc_pid_stat.rfind(")")
+    if rparen < 0:
+        return None
+    fields = proc_pid_stat[rparen + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        start_ticks = int(fields[19])
+    except ValueError:
+        return None
+    if start_ticks < 0:
+        return None
+
+    btime: int | None = None
+    for line in proc_stat.splitlines():
+        if line.startswith("btime "):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    btime = int(parts[1])
+                except ValueError:
+                    return None
+            break
+    if btime is None:
+        return None
+
+    try:
+        return datetime.fromtimestamp(btime + (start_ticks / clk_tck), tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _get_process_start_time_utc(pid: int) -> datetime | None:
+    """Return the UTC start time of the OS process with the given PID, or None if unavailable."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+
+    if sys.platform == "win32" and _kernel32 is not None:
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_time = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            if not _kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel_time),
+                ctypes.byref(user_time),
+            ):
+                return None
+            return _filetime_to_utc(creation.dwHighDateTime, creation.dwLowDateTime)
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    if sys.platform.startswith("linux"):
+        try:
+            clk_tck = os.sysconf("SC_CLK_TCK")
+            proc_pid_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            proc_stat = Path("/proc/stat").read_text(encoding="utf-8", errors="replace")
+            return _parse_linux_proc_start_time_utc(proc_pid_stat, proc_stat, clk_tck)
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    return None
+
+
+def _try_parse_started_utc(raw: Any) -> datetime | None:
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
         if text.endswith("Z"):
@@ -100,7 +201,14 @@ def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
         except ValueError:
-            pass
+            return None
+    return None
+
+
+def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
+    parsed = _try_parse_started_utc(raw)
+    if parsed is not None:
+        return parsed
     return datetime.fromtimestamp(fallback_mtime, tz=timezone.utc)
 
 
@@ -143,7 +251,7 @@ def _normalize_http_url(raw: str | None) -> tuple[str, int | None] | None:
         return None
     if parsed.params or parsed.query or parsed.fragment or parsed.username or parsed.password:
         return None
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    if host not in ("127.0.0.1", "localhost"):
         return None
     if port is None:
         port = 443 if parsed.scheme.lower() == "https" else 80
@@ -156,6 +264,7 @@ def discover_live_instance(
     instance_dir: str | Path | None = None,
     pid_alive_fn: Any = None,
     target_port: int | None = None,
+    process_start_time_fn: Any = None,
 ) -> dict[str, Any] | None:
     """Return the newest valid live Gateway instance descriptor (optionally filtered by port)."""
     directory = Path(instance_dir) if instance_dir is not None else get_instance_directory()
@@ -167,13 +276,18 @@ def discover_live_instance(
         return None
 
     probe = pid_alive_fn or is_pid_alive
+    start_time_probe = (
+        process_start_time_fn
+        if process_start_time_fn is not None
+        else (_get_process_start_time_utc if pid_alive_fn is None else None)
+    )
     candidates: list[tuple[datetime, dict[str, Any]]] = []
 
     for path in entries:
         if not (path.stem.isascii() and path.stem.isdigit()) or _is_reparse_point(path):
             continue
         pid = int(path.stem)
-        if not probe(pid):
+        if pid <= 0 or not probe(pid):
             continue
 
         try:
@@ -198,7 +312,18 @@ def discover_live_instance(
         if port is None or not isinstance(token, str) or not token:
             continue
 
-        started = _parse_started_utc(data.get("started_utc"), stat_res.st_mtime)
+        parsed_started = _try_parse_started_utc(data.get("started_utc"))
+        if start_time_probe is not None and parsed_started is not None:
+            proc_start = start_time_probe(pid)
+            if proc_start is not None:
+                if proc_start.tzinfo is None:
+                    proc_start = proc_start.replace(tzinfo=timezone.utc)
+                else:
+                    proc_start = proc_start.astimezone(timezone.utc)
+                if proc_start > parsed_started + _STALE_PID_GRACE:
+                    continue
+
+        started = parsed_started if parsed_started is not None else datetime.fromtimestamp(stat_res.st_mtime, tz=timezone.utc)
         candidates.append((started, data))
 
     if not candidates:
@@ -252,6 +377,7 @@ class AutoCADGatewayClient:
         self.instance_dir = instance_dir
         self._cached_conn: tuple[str, str] | None = None
         self._cached_conn_at: float = 0.0
+        self._cached_env_key: tuple[str, str, str, str] | None = None
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: Any = None
 
@@ -263,6 +389,7 @@ class AutoCADGatewayClient:
         """Clear cached Gateway endpoint and token so the next request re-discovers."""
         self._cached_conn = None
         self._cached_conn_at = 0.0
+        self._cached_env_key = None
 
     async def aclose(self) -> None:
         """Close the persistent underlying HTTP client if open."""
@@ -349,11 +476,22 @@ class AutoCADGatewayClient:
             return env_tok.strip()
         return None
 
+    @staticmethod
+    def _build_env_cache_key() -> tuple[str, str, str, str]:
+        return (
+            os.getenv("AUTOCAD_GATEWAY_URL") or "",
+            os.getenv("AUTOCAD_GATEWAY_PORT") or "",
+            os.getenv("AUTOCAD_GATEWAY_TOKEN") or "",
+            os.getenv("AUTOCAD_GATEWAY_INSTANCE_DIR") or "",
+        )
+
     def _resolve_connection(self, force_refresh: bool = False) -> tuple[str, str]:
         now = time.monotonic()
+        env_key = self._build_env_cache_key()
         if (
             not force_refresh
             and self._cached_conn is not None
+            and self._cached_env_key == env_key
             and (now - self._cached_conn_at) < self.DISCOVERY_CACHE_TTL_SEC
         ):
             return self._cached_conn
@@ -370,6 +508,7 @@ class AutoCADGatewayClient:
 
         self._cached_conn = (url, token)
         self._cached_conn_at = now
+        self._cached_env_key = env_key
         self.base_url = url
         self.token = token
         return url, token

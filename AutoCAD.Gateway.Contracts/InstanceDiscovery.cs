@@ -127,7 +127,7 @@ public static class InstanceDiscovery
         foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
         {
             string stem = Path.GetFileNameWithoutExtension(file);
-            if (!int.TryParse(stem, out int pid))
+            if (!TryParsePidStem(stem, out int pid))
             {
                 continue;
             }
@@ -202,7 +202,7 @@ public static class InstanceDiscovery
         foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
         {
             string stem = Path.GetFileNameWithoutExtension(file);
-            if (!int.TryParse(stem, out int pid) || !probe(pid))
+            if (!TryParsePidStem(stem, out int pid) || !probe(pid))
             {
                 continue;
             }
@@ -243,6 +243,25 @@ public static class InstanceDiscovery
         }
 
         return candidates.OrderByDescending(c => c.Timestamp).Select(c => c.Descriptor).ToList();
+    }
+
+    private static bool TryParsePidStem(string stem, out int pid)
+    {
+        pid = 0;
+        if (string.IsNullOrEmpty(stem))
+        {
+            return false;
+        }
+
+        foreach (char ch in stem)
+        {
+            if (ch is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        return int.TryParse(stem, NumberStyles.None, CultureInfo.InvariantCulture, out pid) && pid > 0;
     }
 
     private static string ResolveDir(string? directory) =>
