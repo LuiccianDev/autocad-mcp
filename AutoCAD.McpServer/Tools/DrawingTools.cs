@@ -132,20 +132,49 @@ public sealed class DrawingTools
         return await _gatewayClient.PostJsonAsync("entities/create", payload);
     }
 
-    /// <summary>Draws a 2D lightweight polyline in meters.</summary>
+    /// <summary>Draws a 2D lightweight polyline in meters from inline coordinates or a local file (.csv, .xyz, .json).</summary>
     [McpServerTool(Name = "draw_polyline")]
-    [Description("Draw a 2D polyline in meters. 'closed' connects the last vertex to the first. (For multiple entities, prefer 'draw_batch_geometry').")]
-    public async Task<string> DrawPolyline(string points, bool closed = false, string layer = "0")
+    [Description("Draw a 2D polyline in meters from inline vertices 'x1,y1;x2,y2;...' or a local coordinate file (.csv, .xyz, .json). 'closed' connects the last vertex to the first.")]
+    public async Task<string> DrawPolyline(string? points = null, bool closed = false, string layer = "0", string? filePath = null)
     {
+        if (!SecurityPolicy.IsValidSymbolName(layer))
+        {
+            return Error($"Invalid layer name: '{layer}'.");
+        }
+
+        bool hasPoints = !string.IsNullOrWhiteSpace(points);
+        bool hasFilePath = !string.IsNullOrWhiteSpace(filePath);
+        if (hasPoints == hasFilePath)
+        {
+            return Error("Provide either 'points' or 'filePath', not both or neither.");
+        }
+
+        if (hasFilePath)
+        {
+            if (!SecurityPolicy.ValidateLocalFilePath(
+                    filePath,
+                    out string normPath,
+                    out string? pathErr,
+                    SecurityPolicy.CoordinateFileExtensions))
+            {
+                return Error(pathErr ?? "Invalid coordinate file path.", code: "invalid_path");
+            }
+
+            string filePayload = JsonSerializer.Serialize(new
+            {
+                type = "polyline",
+                file_path = normPath,
+                closed,
+                layer = layer.Trim(),
+            });
+
+            return await _gatewayClient.PostJsonAsync("entities/create", filePayload);
+        }
+
         double[][]? pts = ParsePoints(points, 2);
         if (pts == null || pts.Length < 2)
         {
             return Error("At least 2 vertices in 'x1,y1;x2,y2;...' format are required.");
-        }
-
-        if (!SecurityPolicy.IsValidSymbolName(layer))
-        {
-            return Error($"Invalid layer name: '{layer}'.");
         }
 
         double[][] vertices = pts.Select(p => new[] { p[0], p[1] }).ToArray();

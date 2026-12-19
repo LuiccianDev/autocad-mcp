@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [2.7.0] - Unreleased
 
 ### Added
+- **Pass-by-Reference File Handoff & Context Pagination/Spill:**
+  - Added optional local `file_path` handoff (`.csv`, `.xyz`, `.json`) with off-UI-thread streaming parsing (`CoordinateFileParser`), reparse-point checks, and vertex/byte caps to `POST /civil/alignment/create`, `POST /civil/surface/create`, `POST /entities/create` (polylines), and matching `AutoCAD.McpPython` and `AutoCAD.McpServer` tools (`create_civil3d_alignment`, `create_civil3d_surface`, `draw_polyline`).
+  - Added optional `limit`, `offset`, and `spill_to_file` parameters to `GET /context/layers` and `GET /context/texts` (plus `get_layers`/`get_texts`/`read_layers`/`read_texts`), spilling JSON arrays to `%LOCALAPPDATA%\AutoCAD.Gateway\context\` when requested or when inline size exceeds `SecurityPolicy.MaxContextInlineBytes` (512 KiB).
+  - Replaced two-pass Civil 3D request parsing with single-pass `GatewayProtocol.TryDeserializeJsonObject<T>` and added a zero-DOM fast path in `GatewayProtocol.StampDurationAndNormalizeJson` for standard Gateway JSON responses.
 - **Modernized MCP Output Protocol (`AUTOCAD_MCP_OUTPUT_FORMAT`):**
   - Added `AUTOCAD_MCP_OUTPUT_FORMAT` across `AutoCAD.McpServer` (.NET 10) and `AutoCAD.McpPython` supporting `compact` (default) and `json`, with fail-fast startup validation writing strictly to `stderr`.
   - Enabled native `CallToolResult` envelopes: `isError: true` (with `structuredContent: null`) on validation/Gateway/partial-batch errors, native `ImageContent` (`image/png`) in `capture_screenshot(inline=True)` without raw base64 in text or `structuredContent`, and token-saving compact tabular formatters alongside full JSON in `structuredContent`.

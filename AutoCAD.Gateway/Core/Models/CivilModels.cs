@@ -46,6 +46,10 @@ public class CreateAlignmentRequest
     [JsonPropertyName("points")]
     public List<PointXY>? Points { get; set; }
 
+    /// <summary>Optional local file path (.csv, .xyz, .json) containing PI coordinates.</summary>
+    [JsonPropertyName("file_path")]
+    public string? FilePath { get; set; }
+
     /// <summary>Legacy alias for 'points'.</summary>
     [JsonPropertyName("puntos")]
     public List<PointXY>? LegacyPuntos { set => Points ??= value; }
@@ -97,6 +101,10 @@ public class CreateSurfaceRequest
     /// <summary>Survey points (minimum 3, non-collinear).</summary>
     [JsonPropertyName("points")]
     public List<PointXYZ>? Points { get; set; }
+
+    /// <summary>Optional local file path (.csv, .xyz, .json) containing 3D survey coordinates.</summary>
+    [JsonPropertyName("file_path")]
+    public string? FilePath { get; set; }
 
     /// <summary>Legacy alias for 'points'.</summary>
     [JsonPropertyName("puntos")]

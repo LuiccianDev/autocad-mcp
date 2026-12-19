@@ -6,7 +6,13 @@ from urllib.parse import quote
 
 from autocad_mcp import runtime
 from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, num, parse_points
-from autocad_mcp.policy import error_json, has_control_chars
+from autocad_mcp.policy import (
+    COORDINATE_FILE_EXTENSIONS,
+    MAX_GEOMETRY_VERTICES,
+    error_json,
+    has_control_chars,
+    validate_local_file_path,
+)
 from autocad_mcp.tool_mode import catalog
 
 domain = catalog.domain("civil3d")
@@ -116,11 +122,12 @@ async def get_longitudinal_profile(
 @domain.tool(name="create_civil3d_alignment")
 async def create_civil3d_alignment(
     name: str,
-    points: str,
+    points: str | None = None,
     radius: float = 0.0,
     layer: str | None = None,
+    file_path: str | None = None,
 ) -> str:
-    """Create a horizontal alignment in Civil 3D from PI vertices 'x1,y1;x2,y2;...' with fixed radius tangent circular curves."""
+    """Create a horizontal alignment in Civil 3D from inline PI vertices 'x1,y1;x2,y2;...' or a local coordinate file (.csv, .xyz, .json)."""
     if not is_valid_symbol_name(name):
         return error_json(f"Invalid alignment name '{name}'.")
     if not all_finite(radius) or radius < 0:
@@ -128,9 +135,28 @@ async def create_civil3d_alignment(
     if layer is not None and layer.strip() and not is_valid_symbol_name(layer):
         return error_json(f"Invalid layer name '{layer}'.")
 
+    has_points = bool(points and points.strip())
+    has_file_path = bool(file_path and file_path.strip())
+    if has_points == has_file_path:
+        return error_json("Provide either 'points' or 'file_path', not both or neither.")
+
+    if has_file_path:
+        ok, norm_path, err = validate_local_file_path(file_path, COORDINATE_FILE_EXTENSIONS)
+        if not ok:
+            return error_json(err or "Invalid coordinate file path.", code="invalid_path")
+        payload = {
+            "name": name.strip(),
+            "file_path": norm_path,
+            "radius": radius,
+            "layer": layer.strip() if layer and layer.strip() else None,
+        }
+        return await runtime.gateway.post_json("civil/alignment/create", payload)
+
     pts = parse_points(points, 2)
     if not pts or len(pts) < 2:
         return error_json("Invalid 'points' format. Use 'x1,y1;x2,y2;...' with at least 2 PIs.")
+    if len(pts) > MAX_GEOMETRY_VERTICES:
+        return error_json(f"Alignment cannot exceed {MAX_GEOMETRY_VERTICES} PI points.")
 
     payload = {
         "name": name.strip(),
@@ -142,14 +168,35 @@ async def create_civil3d_alignment(
 
 
 @domain.tool(name="create_civil3d_surface")
-async def create_civil3d_surface(name: str, points: str) -> str:
-    """Create a TIN surface in Civil 3D from survey points 'x1,y1,z1;x2,y2,z2;...' (minimum 3 points)."""
+async def create_civil3d_surface(
+    name: str,
+    points: str | None = None,
+    file_path: str | None = None,
+) -> str:
+    """Create a TIN surface in Civil 3D from inline survey points 'x1,y1,z1;x2,y2,z2;...' or a local coordinate file (.csv, .xyz, .json) (minimum 3 points)."""
     if not is_valid_symbol_name(name):
         return error_json(f"Invalid surface name '{name}'.")
+
+    has_points = bool(points and points.strip())
+    has_file_path = bool(file_path and file_path.strip())
+    if has_points == has_file_path:
+        return error_json("Provide either 'points' or 'file_path', not both or neither.")
+
+    if has_file_path:
+        ok, norm_path, err = validate_local_file_path(file_path, COORDINATE_FILE_EXTENSIONS)
+        if not ok:
+            return error_json(err or "Invalid coordinate file path.", code="invalid_path")
+        payload = {
+            "name": name.strip(),
+            "file_path": norm_path,
+        }
+        return await runtime.gateway.post_json("civil/surface/create", payload)
 
     pts = parse_points(points, 3)
     if not pts or len(pts) < 3:
         return error_json("Invalid 'points' format. Use 'x1,y1,z1;x2,y2,z2;...' with at least 3 points.")
+    if len(pts) > MAX_GEOMETRY_VERTICES:
+        return error_json(f"Surface creation cannot exceed {MAX_GEOMETRY_VERTICES} points.")
 
     payload = {
         "name": name.strip(),

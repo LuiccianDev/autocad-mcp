@@ -35,6 +35,9 @@ public static class SecurityPolicy
     /// <summary>Maximum inline PNG payload size in bytes returned by <c>/context/screenshot?inline=true</c> (8 MiB).</summary>
     public const int MaxScreenshotInlineBytes = 8 * 1024 * 1024;
 
+    /// <summary>Maximum inline JSON payload size in bytes returned by context endpoints before spilling to disk (512 KiB).</summary>
+    public const int MaxContextInlineBytes = 512 * 1024;
+
     /// <summary>Maximum geometry vertices or cumulative handle operations permitted per transaction.</summary>
     public const int MaxGeometryVertices = 10_000;
 
@@ -42,6 +45,12 @@ public static class SecurityPolicy
     public static readonly string[] RasterImageExtensions =
     [
         ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif",
+    ];
+
+    /// <summary>Supported coordinate file extensions for pass-by-reference geometry handoff.</summary>
+    public static readonly string[] CoordinateFileExtensions =
+    [
+        ".csv", ".xyz", ".json",
     ];
 
     /// <summary>Returns true when <paramref name="value"/> contains C0 or C1 control characters.</summary>
@@ -377,15 +386,34 @@ public static class SecurityPolicy
             char.IsAsciiLetter(trimmed[0]) &&
             trimmed[1] == ':' &&
             trimmed[2] is '\\' or '/';
-        if (!isWinDriveAbs || !Path.IsPathFullyQualified(trimmed))
+        if (!isWinDriveAbs || (OperatingSystem.IsWindows() && !Path.IsPathFullyQualified(trimmed)))
         {
-            error = "File path must be an absolute local Windows path (for example C:\\folder\\file).";
+            if (trimmed.StartsWith("/mnt/", StringComparison.OrdinalIgnoreCase) &&
+                trimmed.Length >= 7 &&
+                char.IsAsciiLetter(trimmed[5]) &&
+                trimmed[6] == '/')
+            {
+                char drive = char.ToUpperInvariant(trimmed[5]);
+                string winExample = $"{drive}:\\{trimmed[7..].Replace('/', '\\')}";
+                error = $"WSL path '{trimmed}' cannot be read directly by the Windows AutoCAD Gateway. Supply a Windows drive path such as '{winExample}'.";
+            }
+            else if (trimmed.StartsWith('/'))
+            {
+                error = $"POSIX path '{trimmed}' cannot be read by the Windows AutoCAD Gateway. Supply an absolute Windows drive path (for example C:\\folder\\file) or translate /mnt/<drive>/... to <DRIVE>:\\....";
+            }
+            else
+            {
+                error = "File path must be an absolute local Windows path (for example C:\\folder\\file).";
+            }
+
             return false;
         }
 
         try
         {
-            normalized = Path.GetFullPath(trimmed);
+            normalized = OperatingSystem.IsWindows()
+                ? Path.GetFullPath(trimmed)
+                : NormalizeWindowsDrivePath(trimmed);
         }
         catch (Exception ex)
         {
@@ -406,5 +434,64 @@ public static class SecurityPolicy
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Walks any existing ancestor directories and leaf file for <paramref name="fullPath"/> and rejects
+    /// symbolic links or NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>).
+    /// </summary>
+    /// <param name="fullPath">Absolute local path to inspect.</param>
+    /// <param name="error">Human-readable rejection reason when a reparse point is detected.</param>
+    /// <returns><c>true</c> when no existing component along the path is a reparse point; otherwise <c>false</c>.</returns>
+    public static bool EnsureNoReparsePoints(string? fullPath, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return true;
+        }
+
+        string current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (File.Exists(current) || Directory.Exists(current))
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.";
+                    return false;
+                }
+            }
+
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            current = parent;
+        }
+
+        return true;
+    }
+
+    private static string NormalizeWindowsDrivePath(string trimmed)
+    {
+        char drive = char.ToUpperInvariant(trimmed[0]);
+        string[] parts = trimmed[2..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        var clean = new List<string>(parts.Length);
+        foreach (string part in parts)
+        {
+            if (part == ".")
+            {
+                continue;
+            }
+
+            clean.Add(part);
+        }
+
+        return clean.Count == 0
+            ? $"{drive}:\\"
+            : $"{drive}:\\{string.Join('\\', clean)}";
     }
 }

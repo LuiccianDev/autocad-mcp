@@ -149,15 +149,21 @@ public sealed class Civil3DTools
             (string.IsNullOrWhiteSpace(alignmentName) ? string.Empty : $"&alignment={Uri.EscapeDataString(alignmentName.Trim())}"));
     }
 
-    /// <summary>Creates a horizontal alignment from PI coordinates.</summary>
+    /// <summary>Creates a horizontal alignment from PI coordinates or a local coordinate file (.csv, .xyz, .json).</summary>
     /// <param name="name">Unique alignment name.</param>
-    /// <param name="points">PIs formatted as 'x1,y1;x2,y2;...' (minimum 2 PIs).</param>
+    /// <param name="points">Optional inline PIs formatted as 'x1,y1;x2,y2;...' (minimum 2 PIs). Mutually exclusive with filePath.</param>
     /// <param name="radius">Fixed curve radius in meters; 0 = no curves.</param>
     /// <param name="layer">Optional target layer name.</param>
+    /// <param name="filePath">Optional absolute Windows file path (.csv, .xyz, .json) with PI coordinates. Mutually exclusive with points.</param>
     /// <returns>Asynchronous task returning creation confirmation JSON.</returns>
     [McpServerTool(Name = "create_civil3d_alignment")]
-    [Description("Create a horizontal alignment in Civil 3D from PI vertices 'x1,y1;x2,y2;...' with fixed radius tangent circular curves.")]
-    public Task<string> CreateCivil3DAlignment(string name, string points, double radius = 0, string? layer = null)
+    [Description("Create a horizontal alignment in Civil 3D from inline PI vertices 'x1,y1;x2,y2;...' or a local coordinate file (.csv, .xyz, .json) with fixed radius tangent circular curves.")]
+    public Task<string> CreateCivil3DAlignment(
+        string name,
+        string? points = null,
+        double radius = 0,
+        string? layer = null,
+        string? filePath = null)
     {
         if (!SecurityPolicy.IsValidSymbolName(name))
         {
@@ -172,6 +178,34 @@ public sealed class Civil3DTools
         if (!string.IsNullOrWhiteSpace(layer) && !SecurityPolicy.IsValidSymbolName(layer))
         {
             return Task.FromResult(CadFormat.Error($"Invalid layer name '{layer}'."));
+        }
+
+        bool hasPoints = !string.IsNullOrWhiteSpace(points);
+        bool hasFilePath = !string.IsNullOrWhiteSpace(filePath);
+        if (hasPoints == hasFilePath)
+        {
+            return Task.FromResult(CadFormat.Error("Provide either 'points' or 'filePath', not both or neither."));
+        }
+
+        if (hasFilePath)
+        {
+            if (!SecurityPolicy.ValidateLocalFilePath(
+                    filePath,
+                    out string normPath,
+                    out string? pathErr,
+                    SecurityPolicy.CoordinateFileExtensions))
+            {
+                return Task.FromResult(CadFormat.Error(pathErr ?? "Invalid coordinate file path.", code: "invalid_path"));
+            }
+
+            string fileJson = JsonSerializer.Serialize(new
+            {
+                name = name.Trim(),
+                file_path = normPath,
+                radius,
+                layer = string.IsNullOrWhiteSpace(layer) ? null : layer.Trim(),
+            });
+            return _gatewayClient.PostJsonAsync("civil/alignment/create", fileJson);
         }
 
         double[][]? pts = CadFormat.ParsePoints(points, 2);
@@ -190,17 +224,44 @@ public sealed class Civil3DTools
         return _gatewayClient.PostJsonAsync("civil/alignment/create", json);
     }
 
-    /// <summary>Creates a TIN surface from survey points.</summary>
+    /// <summary>Creates a TIN surface from survey points or a local coordinate file (.csv, .xyz, .json).</summary>
     /// <param name="name">Unique surface name.</param>
-    /// <param name="points">Points formatted as 'x1,y1,z1;x2,y2,z2;...' (minimum 3 points).</param>
+    /// <param name="points">Optional inline points formatted as 'x1,y1,z1;x2,y2,z2;...' (minimum 3 points). Mutually exclusive with filePath.</param>
+    /// <param name="filePath">Optional absolute Windows file path (.csv, .xyz, .json) with 3D survey coordinates. Mutually exclusive with points.</param>
     /// <returns>Asynchronous task returning surface creation confirmation JSON.</returns>
     [McpServerTool(Name = "create_civil3d_surface")]
-    [Description("Create a TIN surface in Civil 3D from survey points 'x1,y1,z1;x2,y2,z2;...' (minimum 3 points).")]
-    public Task<string> CreateCivil3DSurface(string name, string points)
+    [Description("Create a TIN surface in Civil 3D from inline survey points 'x1,y1,z1;x2,y2,z2;...' or a local coordinate file (.csv, .xyz, .json) (minimum 3 points).")]
+    public Task<string> CreateCivil3DSurface(string name, string? points = null, string? filePath = null)
     {
         if (!SecurityPolicy.IsValidSymbolName(name))
         {
             return Task.FromResult(CadFormat.Error($"Invalid surface name '{name}'."));
+        }
+
+        bool hasPoints = !string.IsNullOrWhiteSpace(points);
+        bool hasFilePath = !string.IsNullOrWhiteSpace(filePath);
+        if (hasPoints == hasFilePath)
+        {
+            return Task.FromResult(CadFormat.Error("Provide either 'points' or 'filePath', not both or neither."));
+        }
+
+        if (hasFilePath)
+        {
+            if (!SecurityPolicy.ValidateLocalFilePath(
+                    filePath,
+                    out string normPath,
+                    out string? pathErr,
+                    SecurityPolicy.CoordinateFileExtensions))
+            {
+                return Task.FromResult(CadFormat.Error(pathErr ?? "Invalid coordinate file path.", code: "invalid_path"));
+            }
+
+            string fileJson = JsonSerializer.Serialize(new
+            {
+                name = name.Trim(),
+                file_path = normPath,
+            });
+            return _gatewayClient.PostJsonAsync("civil/surface/create", fileJson);
         }
 
         double[][]? pts = CadFormat.ParsePoints(points, 3);

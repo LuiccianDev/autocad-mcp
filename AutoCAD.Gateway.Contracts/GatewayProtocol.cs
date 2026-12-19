@@ -1,5 +1,8 @@
 using System;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -144,6 +147,155 @@ public static class GatewayProtocol
         string normalized = parsed.AbsoluteUri.EndsWith('/') ? parsed.AbsoluteUri : parsed.AbsoluteUri + "/";
         uri = new Uri(normalized, UriKind.Absolute);
         return true;
+    }
+
+    /// <summary>
+    /// Deserializes a JSON object request body directly into <typeparamref name="T"/> in a single pass
+    /// without an intermediate <see cref="JsonDocument"/> parse or root clone.
+    /// </summary>
+    /// <typeparam name="T">Target DTO class.</typeparam>
+    /// <param name="body">Raw UTF-8 decoded JSON body.</param>
+    /// <param name="value">Deserialized object on success.</param>
+    /// <param name="errorCode">Gateway error code on failure (<c>bad_request</c> or <c>bad_json</c>).</param>
+    /// <param name="errorMessage">Human-readable error message on failure.</param>
+    /// <returns><c>true</c> when deserialization succeeded; otherwise <c>false</c>.</returns>
+    public static bool TryDeserializeJsonObject<T>(
+        string? body,
+        out T? value,
+        out string? errorCode,
+        out string? errorMessage) where T : class
+    {
+        value = null;
+        errorCode = null;
+        errorMessage = null;
+
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            errorCode = "bad_request";
+            errorMessage = "Request body cannot be empty.";
+            return false;
+        }
+
+        ReadOnlySpan<char> trimmed = body.AsSpan().Trim();
+        if (trimmed.IsEmpty || trimmed[0] != '{' || trimmed[^1] != '}')
+        {
+            errorCode = "bad_request";
+            errorMessage = "Request body must be a JSON object.";
+            return false;
+        }
+
+        try
+        {
+            T? deserialized = JsonSerializer.Deserialize<T>(body, WireJsonOptions);
+            if (deserialized is null)
+            {
+                errorCode = "bad_request";
+                errorMessage = "Empty or invalid JSON body.";
+                return false;
+            }
+
+            value = deserialized;
+            return true;
+        }
+        catch (JsonException)
+        {
+            errorCode = "bad_json";
+            errorMessage = "Invalid field types in JSON request body.";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Appends <c>duration_ms</c> (and <c>ok</c> if missing on legacy envelopes) to a JSON response object.
+    /// Uses a zero-DOM fast path for standard Gateway JSON objects that already contain <c>"ok":</c> and end with <c>}</c>.
+    /// </summary>
+    public static string StampDurationAndNormalizeJson(string jsonBody, double durationMs) =>
+        StampDurationAndNormalizeJson(jsonBody, durationMs, out _);
+
+    /// <summary>
+    /// Appends <c>duration_ms</c> (and <c>ok</c> if missing on legacy envelopes) to a JSON response object,
+    /// reporting whether the zero-DOM fast path was used.
+    /// </summary>
+    public static string StampDurationAndNormalizeJson(string jsonBody, double durationMs, out bool usedFastPath)
+    {
+        usedFastPath = false;
+        if (string.IsNullOrWhiteSpace(jsonBody))
+        {
+            return jsonBody;
+        }
+
+        ReadOnlySpan<char> span = jsonBody.AsSpan().TrimEnd();
+        int closeIdx = span.Length - 1;
+        if (closeIdx < 1 || span[closeIdx] != '}')
+        {
+            return jsonBody;
+        }
+
+        ReadOnlySpan<char> leadingTrimmed = span.TrimStart();
+        bool isStandardEnvelope = leadingTrimmed.StartsWith("{\"status\":\"", StringComparison.Ordinal) ||
+            leadingTrimmed.StartsWith("{\"ok\":", StringComparison.Ordinal);
+
+        if (isStandardEnvelope)
+        {
+            bool fastHasOk = span.Contains("\"ok\":".AsSpan(), StringComparison.Ordinal);
+            if (fastHasOk)
+            {
+                usedFastPath = true;
+                if (span.Contains("\"duration_ms\":".AsSpan(), StringComparison.Ordinal))
+                {
+                    return jsonBody;
+                }
+
+                double rounded = Math.Round(durationMs, 2);
+                return string.Concat(
+                    span[..closeIdx],
+                    ",\"duration_ms\":",
+                    rounded.ToString(CultureInfo.InvariantCulture),
+                    "}");
+            }
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(jsonBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return jsonBody;
+            }
+
+            bool hasOk = doc.RootElement.TryGetProperty("ok", out _);
+            bool hasDuration = doc.RootElement.TryGetProperty("duration_ms", out _);
+            if (hasOk && hasDuration)
+            {
+                return jsonBody;
+            }
+
+            var extra = new StringBuilder(48);
+            bool hasProps = doc.RootElement.EnumerateObject().MoveNext();
+            if (!hasOk &&
+                doc.RootElement.TryGetProperty("status", out JsonElement statusEl) &&
+                statusEl.ValueKind == JsonValueKind.String)
+            {
+                bool isOk = string.Equals(statusEl.GetString(), "success", StringComparison.OrdinalIgnoreCase);
+                extra.Append(hasProps ? ",\"ok\":" : "\"ok\":").Append(isOk ? "true" : "false");
+                hasProps = true;
+            }
+
+            if (!hasDuration)
+            {
+                double rounded = Math.Round(durationMs, 2);
+                extra.Append(hasProps ? ",\"duration_ms\":" : "\"duration_ms\":").Append(rounded.ToString(CultureInfo.InvariantCulture));
+            }
+
+            return extra.Length == 0
+                ? jsonBody
+                : string.Concat(span[..closeIdx], extra.ToString(), "}");
+        }
+        catch (JsonException ex)
+        {
+            Trace.TraceWarning("Skipped duration_ms stamping on non-JSON response payload: {0}", ex.Message);
+            return jsonBody;
+        }
     }
 }
 

@@ -85,10 +85,11 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         });
 
     /// <inheritdoc/>
-    public Task<string> ReadLayersAsync() =>
-        Acad.Read(ctx =>
+    public async Task<string> ReadLayersAsync(int? limit = null, int? offset = null, bool spillToFile = false)
+    {
+        List<LayerInfo> list = await Acad.Read(ctx =>
         {
-            var list = new List<LayerInfo>();
+            var layers = new List<LayerInfo>();
             var lt = (LayerTable)ctx.Tr.GetObject(ctx.Db.LayerTableId, OpenMode.ForRead);
             foreach (ObjectId id in lt)
             {
@@ -106,7 +107,7 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                         ltName = ltRec.Name;
                     }
 
-                    list.Add(new LayerInfo
+                    layers.Add(new LayerInfo
                     {
                         Name = ltr.Name,
                         IsLocked = ltr.IsLocked,
@@ -121,13 +122,22 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 }
             }
 
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                data = list,
-            }, GatewayProtocol.WireJsonOptions);
-        });
+            return layers;
+        }).ConfigureAwait(false);
+
+        try
+        {
+            return ContextResponseFormatter.FormatListResponse(list, "layers", limit, offset, spillToFile);
+        }
+        catch (CoordinateFileException ex)
+        {
+            throw new AcadGatewayException(ex.Code, ex.Message);
+        }
+        catch (ArgumentOutOfRangeException ex)
+        {
+            throw new AcadGatewayException("bad_query", ex.Message);
+        }
+    }
 
     /// <inheritdoc/>
     public Task<string> ReadExtentsAsync() =>
@@ -154,10 +164,11 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         });
 
     /// <inheritdoc/>
-    public Task<string> ReadTextsAsync() =>
-        Acad.Read(ctx =>
+    public async Task<string> ReadTextsAsync(int? limit = null, int? offset = null, bool spillToFile = false)
+    {
+        List<TextEntityInfo> list = await Acad.Read(ctx =>
         {
-            var list = new List<TextEntityInfo>();
+            var texts = new List<TextEntityInfo>();
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
@@ -171,7 +182,7 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 DBObject ent = ctx.Tr.GetObject(objId, OpenMode.ForRead, false);
                 if (ent is DBText dbText)
                 {
-                    list.Add(new TextEntityInfo
+                    texts.Add(new TextEntityInfo
                     {
                         Type = "DBText",
                         Text = dbText.TextString,
@@ -182,7 +193,7 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 }
                 else if (ent is MText mText)
                 {
-                    list.Add(new TextEntityInfo
+                    texts.Add(new TextEntityInfo
                     {
                         Type = "MText",
                         Text = mText.Contents,
@@ -193,13 +204,22 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 }
             }
 
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                data = list,
-            }, GatewayProtocol.WireJsonOptions);
-        });
+            return texts;
+        }).ConfigureAwait(false);
+
+        try
+        {
+            return ContextResponseFormatter.FormatListResponse(list, "texts", limit, offset, spillToFile);
+        }
+        catch (CoordinateFileException ex)
+        {
+            throw new AcadGatewayException(ex.Code, ex.Message);
+        }
+        catch (ArgumentOutOfRangeException ex)
+        {
+            throw new AcadGatewayException("bad_query", ex.Message);
+        }
+    }
 
     /// <inheritdoc/>
     public Task<string> ReadBlocksAsync() =>

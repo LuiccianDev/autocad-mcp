@@ -3,10 +3,33 @@
 from __future__ import annotations
 
 from autocad_mcp import runtime
-from autocad_mcp.policy import GUIDE_ROUTE, TOOLS_ROUTE
+from autocad_mcp.policy import GUIDE_ROUTE, MAX_QUERY_LIMIT, TOOLS_ROUTE, error_json
 from autocad_mcp.tool_mode import catalog
 
 domain = catalog.domain("context")
+
+
+async def _get_context_list(
+    route: str,
+    limit: int | None = None,
+    offset: int | None = None,
+    spill_to_file: bool = False,
+) -> str:
+    if limit is not None and (isinstance(limit, bool) or limit < 1 or limit > MAX_QUERY_LIMIT):
+        return error_json(f"'limit' must be between 1 and {MAX_QUERY_LIMIT}.")
+    if offset is not None and (isinstance(offset, bool) or offset < 0):
+        return error_json("'offset' must be >= 0.")
+
+    params: list[str] = []
+    if limit is not None:
+        params.append(f"limit={limit}")
+    if offset is not None:
+        params.append(f"offset={offset}")
+    if spill_to_file:
+        params.append("spill_to_file=true")
+
+    endpoint = f"{route}?{'&'.join(params)}" if params else route
+    return await runtime.gateway.get_context(endpoint)
 
 
 @domain.tool(name="get_drawing_info", core=True)
@@ -22,15 +45,23 @@ async def get_entities() -> str:
 
 
 @domain.tool(name="get_layers", core=True)
-async def get_layers() -> str:
-    """Retrieve the full list of AutoCAD drawing layers with their states (locked, frozen, off) and ACI color index."""
-    return await runtime.gateway.get_context("context/layers")
+async def get_layers(
+    limit: int | None = None,
+    offset: int | None = None,
+    spill_to_file: bool = False,
+) -> str:
+    """Retrieve AutoCAD drawing layers with their states (locked, frozen, off) and ACI color index. Supports optional limit, offset, and spill_to_file."""
+    return await _get_context_list("context/layers", limit=limit, offset=offset, spill_to_file=spill_to_file)
 
 
 @domain.tool(name="get_texts")
-async def get_texts() -> str:
-    """List all text entities (DBText and MText) in the drawing with text contents, exact (X, Y) coordinates, and layers."""
-    return await runtime.gateway.get_context("context/texts")
+async def get_texts(
+    limit: int | None = None,
+    offset: int | None = None,
+    spill_to_file: bool = False,
+) -> str:
+    """List text entities (DBText and MText) in the drawing with text contents, exact (X, Y) coordinates, and layers. Supports optional limit, offset, and spill_to_file."""
+    return await _get_context_list("context/texts", limit=limit, offset=offset, spill_to_file=spill_to_file)
 
 
 @domain.tool(name="get_drawing_extents", core=True)
@@ -59,9 +90,13 @@ async def capture_screenshot(inline: bool = False) -> str:
 
 
 @domain.alias(name="read_layers", alias_of="get_layers")
-async def read_layers() -> str:
-    """Alias for get_layers: Retrieve the full list of AutoCAD drawing layers with their states."""
-    return await get_layers()
+async def read_layers(
+    limit: int | None = None,
+    offset: int | None = None,
+    spill_to_file: bool = False,
+) -> str:
+    """Alias for get_layers: Retrieve AutoCAD drawing layers with optional pagination or file spill."""
+    return await get_layers(limit=limit, offset=offset, spill_to_file=spill_to_file)
 
 
 @domain.alias(name="read_objects", alias_of="get_entities")
@@ -71,9 +106,13 @@ async def read_objects() -> str:
 
 
 @domain.alias(name="read_texts", alias_of="get_texts")
-async def read_texts() -> str:
-    """Alias for get_texts: List all text entities with contents and coordinates."""
-    return await get_texts()
+async def read_texts(
+    limit: int | None = None,
+    offset: int | None = None,
+    spill_to_file: bool = False,
+) -> str:
+    """Alias for get_texts: List text entities with optional pagination or file spill."""
+    return await get_texts(limit=limit, offset=offset, spill_to_file=spill_to_file)
 
 
 @domain.alias(name="read_selection", alias_of="get_selection_count")
