@@ -12,7 +12,11 @@ namespace AutoCAD.Gateway.Services;
 /// </summary>
 internal static class EntityModifier
 {
-    internal static string ModifyEntityInTransaction(Database db, Transaction tr, JsonElement spec)
+    internal static string ModifyEntityInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        TransactionTableCache? cache = null)
     {
         string handle = DatabaseHelpers.GetRequiredString(spec, "handle");
         if (!SecurityPolicy.IsValidEntityHandle(handle))
@@ -21,12 +25,12 @@ internal static class EntityModifier
         }
 
         ObjectId id = Acad.ToObjectId(db, handle);
-        if (tr.GetObject(id, OpenMode.ForWrite, false) is not Entity ent)
+        if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent)
         {
             throw new AcadGatewayException("not_found", $"Object '{handle}' is not a mutable drawing entity.");
         }
 
-        DatabaseHelpers.ValidateAndApplyEntityProperties(ent, db, tr, spec);
+        EntityPropertyPatch propPatch = DatabaseHelpers.ValidateEntityProperties(db, tr, spec, cache);
 
         switch (ent)
         {
@@ -39,6 +43,8 @@ internal static class EntityModifier
                     throw new AcadGatewayException("bad_argument", "Line start and end points cannot be identical.");
                 }
 
+                line.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(line, db, tr, propPatch, cache);
                 line.StartPoint = nextStart;
                 line.EndPoint = nextEnd;
                 break;
@@ -46,22 +52,27 @@ internal static class EntityModifier
 
             case Circle circle:
             {
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "radius") is double cr)
+                double? nextRadius = DatabaseHelpers.GetFiniteDoubleOpt(spec, "radius");
+                if (nextRadius is <= 0)
                 {
-                    if (cr <= 0) throw new AcadGatewayException("bad_argument", "Circle radius must be > 0.");
-                    circle.Radius = cr;
+                    throw new AcadGatewayException("bad_argument", "Circle radius must be > 0.");
                 }
 
-                circle.Center = DatabaseHelpers.ReadUpdatedPoint3d(circle.Center, spec, "center", "x", "y", "z");
+                Point3d nextCenter = DatabaseHelpers.ReadUpdatedPoint3d(circle.Center, spec, "center", "x", "y", "z");
+
+                circle.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(circle, db, tr, propPatch, cache);
+                if (nextRadius.HasValue) circle.Radius = nextRadius.Value;
+                circle.Center = nextCenter;
                 break;
             }
 
             case Arc arc:
             {
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "radius") is double ar)
+                double? nextRadius = DatabaseHelpers.GetFiniteDoubleOpt(spec, "radius");
+                if (nextRadius is <= 0)
                 {
-                    if (ar <= 0) throw new AcadGatewayException("bad_argument", "Arc radius must be > 0.");
-                    arc.Radius = ar;
+                    throw new AcadGatewayException("bad_argument", "Arc radius must be > 0.");
                 }
 
                 double nextStartRad = DatabaseHelpers.GetFiniteDoubleOpt(spec, "start_angle") is double sa
@@ -76,59 +87,99 @@ internal static class EntityModifier
                     throw new AcadGatewayException("bad_argument", "Arc start_angle and end_angle must differ.");
                 }
 
-                arc.Center = DatabaseHelpers.ReadUpdatedPoint3d(arc.Center, spec, "center", "x", "y", "z");
+                Point3d nextCenter = DatabaseHelpers.ReadUpdatedPoint3d(arc.Center, spec, "center", "x", "y", "z");
+
+                arc.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(arc, db, tr, propPatch, cache);
+                if (nextRadius.HasValue) arc.Radius = nextRadius.Value;
+                arc.Center = nextCenter;
                 arc.StartAngle = nextStartRad;
                 arc.EndAngle = nextEndRad;
                 break;
             }
 
             case Polyline pl:
-                if (DatabaseHelpers.GetBoolOpt(spec, "closed") is bool closed) pl.Closed = closed;
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "elevation") is double elev) pl.Elevation = elev;
+            {
+                bool? closed = DatabaseHelpers.GetBoolOpt(spec, "closed");
+                double? elev = DatabaseHelpers.GetFiniteDoubleOpt(spec, "elevation");
+
+                pl.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(pl, db, tr, propPatch, cache);
+                if (closed.HasValue) pl.Closed = closed.Value;
+                if (elev.HasValue) pl.Elevation = elev.Value;
                 break;
+            }
 
             case DBText dbText:
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "height") is double th)
+            {
+                double? nextHeight = DatabaseHelpers.GetFiniteDoubleOpt(spec, "height");
+                if (nextHeight is <= 0)
                 {
-                    if (th <= 0) throw new AcadGatewayException("bad_argument", "Text height must be > 0.");
-                    dbText.Height = th;
+                    throw new AcadGatewayException("bad_argument", "Text height must be > 0.");
                 }
 
-                if (DatabaseHelpers.GetStringOpt(spec, "text") is string ts) dbText.TextString = ts;
-                dbText.Position = DatabaseHelpers.ReadUpdatedPoint3d(dbText.Position, spec, "position", "x", "y", "z");
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "rotation") is double trDeg) dbText.Rotation = DatabaseHelpers.ToRadians(trDeg);
+                string? nextText = DatabaseHelpers.GetStringOpt(spec, "text");
+                Point3d nextPosition = DatabaseHelpers.ReadUpdatedPoint3d(dbText.Position, spec, "position", "x", "y", "z");
+                double? nextRotationDeg = DatabaseHelpers.GetFiniteDoubleOpt(spec, "rotation");
+
+                dbText.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(dbText, db, tr, propPatch, cache);
+                if (nextHeight.HasValue) dbText.Height = nextHeight.Value;
+                if (nextText is not null) dbText.TextString = nextText;
+                dbText.Position = nextPosition;
+                if (nextRotationDeg.HasValue) dbText.Rotation = DatabaseHelpers.ToRadians(nextRotationDeg.Value);
                 break;
+            }
 
             case MText mText:
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "height") is double mh)
+            {
+                double? nextHeight = DatabaseHelpers.GetFiniteDoubleOpt(spec, "height");
+                if (nextHeight is <= 0)
                 {
-                    if (mh <= 0) throw new AcadGatewayException("bad_argument", "MText height must be > 0.");
-                    mText.TextHeight = mh;
+                    throw new AcadGatewayException("bad_argument", "MText height must be > 0.");
                 }
 
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "width") is double mw)
+                double? nextWidth = DatabaseHelpers.GetFiniteDoubleOpt(spec, "width");
+                if (nextWidth is < 0)
                 {
-                    if (mw < 0) throw new AcadGatewayException("bad_argument", "MText width must be >= 0.");
-                    mText.Width = mw;
+                    throw new AcadGatewayException("bad_argument", "MText width must be >= 0.");
                 }
 
-                if (DatabaseHelpers.GetStringOpt(spec, "text") is string ms) mText.Contents = ms;
-                mText.Location = DatabaseHelpers.ReadUpdatedPoint3d(mText.Location, spec, "position", "x", "y", "z");
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "rotation") is double mrDeg) mText.Rotation = DatabaseHelpers.ToRadians(mrDeg);
+                string? nextText = DatabaseHelpers.GetStringOpt(spec, "text");
+                Point3d nextLocation = DatabaseHelpers.ReadUpdatedPoint3d(mText.Location, spec, "position", "x", "y", "z");
+                double? nextRotationDeg = DatabaseHelpers.GetFiniteDoubleOpt(spec, "rotation");
+
+                mText.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(mText, db, tr, propPatch, cache);
+                if (nextHeight.HasValue) mText.TextHeight = nextHeight.Value;
+                if (nextWidth.HasValue) mText.Width = nextWidth.Value;
+                if (nextText is not null) mText.Contents = nextText;
+                mText.Location = nextLocation;
+                if (nextRotationDeg.HasValue) mText.Rotation = DatabaseHelpers.ToRadians(nextRotationDeg.Value);
                 break;
+            }
 
             case BlockReference br:
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "scale") is double bs)
+            {
+                double? nextScale = DatabaseHelpers.GetFiniteDoubleOpt(spec, "scale");
+                if (nextScale is <= 0)
                 {
-                    if (bs <= 0) throw new AcadGatewayException("bad_argument", "Block scale must be greater than zero.");
-                    br.ScaleFactors = new Scale3d(bs);
+                    throw new AcadGatewayException("bad_argument", "Block scale must be greater than zero.");
                 }
 
-                br.Position = DatabaseHelpers.ReadUpdatedPoint3d(br.Position, spec, "position", "x", "y", "z");
-                if (DatabaseHelpers.GetFiniteDoubleOpt(spec, "rotation") is double brDeg) br.Rotation = DatabaseHelpers.ToRadians(brDeg);
+                Point3d nextPosition = DatabaseHelpers.ReadUpdatedPoint3d(br.Position, spec, "position", "x", "y", "z");
+                double? nextRotationDeg = DatabaseHelpers.GetFiniteDoubleOpt(spec, "rotation");
+
+                br.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(br, db, tr, propPatch, cache);
+                if (nextScale.HasValue) br.ScaleFactors = new Scale3d(nextScale.Value);
+                br.Position = nextPosition;
+                if (nextRotationDeg.HasValue) br.Rotation = DatabaseHelpers.ToRadians(nextRotationDeg.Value);
                 break;
+            }
 
             default:
+            {
                 if (HasGeometryFields(spec))
                 {
                     throw new AcadGatewayException(
@@ -136,7 +187,10 @@ internal static class EntityModifier
                         $"Geometry edits are not supported for entity type '{ent.GetRXClass().DxfName}'; only layer, color_index, and linetype can be modified.");
                 }
 
+                ent.UpgradeOpen();
+                DatabaseHelpers.ApplyEntityProperties(ent, db, tr, propPatch, cache);
                 break;
+            }
         }
 
         return ent.Handle.ToString();

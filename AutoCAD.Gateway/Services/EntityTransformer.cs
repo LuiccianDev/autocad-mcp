@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Text.Json;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
+using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
 
 namespace AutoCAD.Gateway.Services;
@@ -12,9 +13,21 @@ namespace AutoCAD.Gateway.Services;
 /// </summary>
 internal static class EntityTransformer
 {
-    internal static List<string> TransformEntitiesInTransaction(Database db, Transaction tr, JsonElement spec)
+    internal static List<string> TransformEntitiesInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        TransactionTableCache? cache = null,
+        int? maxResultHandles = null)
     {
         List<ObjectId> ids = DatabaseHelpers.ResolveHandles(db, spec);
+        if (maxResultHandles.HasValue && ids.Count > maxResultHandles.Value)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"Batch operations exceeded cumulative limit of {SecurityPolicy.MaxGeometryVertices} handles.");
+        }
+
         string op = DatabaseHelpers.GetRequiredString(spec, "operation").ToLowerInvariant();
         bool eraseSource = DatabaseHelpers.GetBoolOpt(spec, "erase_source") ?? false;
 
@@ -73,19 +86,56 @@ internal static class EntityTransformer
         }
 
         var resultHandles = new List<string>(ids.Count);
-        foreach (ObjectId id in ids)
+        if (cloneEntities)
         {
-            if (cloneEntities)
+            Dictionary<ObjectId, BlockTableRecord> ownerCache = cache is not null
+                ? cache.GetWriteOwnerCache()
+                : new Dictionary<ObjectId, BlockTableRecord>();
+
+            var targets = new List<(Entity Source, BlockTableRecord Owner)>(ids.Count);
+            foreach (ObjectId id in ids)
             {
-                resultHandles.Add(CloneAndTransform(tr, id, matrix));
+                if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity src)
+                {
+                    throw new AcadGatewayException("bad_argument", $"Handle '{id.Handle}' is not a top-level drawing entity.");
+                }
+
+                ObjectId ownerId = src.BlockId;
+                if (!ownerCache.TryGetValue(ownerId, out BlockTableRecord? owner))
+                {
+                    if (tr.GetObject(ownerId, OpenMode.ForWrite, false) is not BlockTableRecord openedOwner)
+                    {
+                        throw new AcadGatewayException("bad_argument", $"Entity '{src.Handle}' cannot be cloned outside a block space.");
+                    }
+
+                    owner = openedOwner;
+                    ownerCache[ownerId] = owner;
+                }
+
+                targets.Add((src, owner));
             }
-            else
+
+            foreach ((Entity src, BlockTableRecord owner) in targets)
             {
-                if (tr.GetObject(id, OpenMode.ForWrite, false) is not Entity ent)
+                resultHandles.Add(CloneAndTransform(tr, src, owner, matrix));
+            }
+        }
+        else
+        {
+            var targets = new List<Entity>(ids.Count);
+            foreach (ObjectId id in ids)
+            {
+                if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent)
                 {
                     throw new AcadGatewayException("bad_argument", $"Handle '{id.Handle}' is not a mutable drawing entity.");
                 }
 
+                targets.Add(ent);
+            }
+
+            foreach (Entity ent in targets)
+            {
+                ent.UpgradeOpen();
                 ent.TransformBy(matrix);
                 resultHandles.Add(ent.Handle.ToString());
             }
@@ -94,17 +144,35 @@ internal static class EntityTransformer
         return resultHandles;
     }
 
-    internal static List<string> DeleteEntitiesInTransaction(Database db, Transaction tr, JsonElement spec)
+    internal static List<string> DeleteEntitiesInTransaction(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        int? maxResultHandles = null)
     {
         List<ObjectId> ids = DatabaseHelpers.ResolveHandles(db, spec);
-        var deleted = new List<string>(ids.Count);
+        if (maxResultHandles.HasValue && ids.Count > maxResultHandles.Value)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"Batch operations exceeded cumulative limit of {SecurityPolicy.MaxGeometryVertices} handles.");
+        }
+
+        var targets = new List<Entity>(ids.Count);
         foreach (ObjectId id in ids)
         {
-            if (tr.GetObject(id, OpenMode.ForWrite, false) is not Entity ent)
+            if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent)
             {
                 throw new AcadGatewayException("bad_argument", $"Handle '{id.Handle}' is not a deletable drawing entity.");
             }
 
+            targets.Add(ent);
+        }
+
+        var deleted = new List<string>(targets.Count);
+        foreach (Entity ent in targets)
+        {
+            ent.UpgradeOpen();
             string h = ent.Handle.ToString();
             ent.Erase();
             deleted.Add(h);
@@ -113,18 +181,8 @@ internal static class EntityTransformer
         return deleted;
     }
 
-    private static string CloneAndTransform(Transaction tr, ObjectId id, Matrix3d matrix)
+    private static string CloneAndTransform(Transaction tr, Entity src, BlockTableRecord owner, Matrix3d matrix)
     {
-        if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity src)
-        {
-            throw new AcadGatewayException("bad_argument", $"Handle '{id.Handle}' is not a top-level drawing entity.");
-        }
-
-        if (tr.GetObject(src.BlockId, OpenMode.ForWrite, false) is not BlockTableRecord owner)
-        {
-            throw new AcadGatewayException("bad_argument", $"Entity '{src.Handle}' cannot be cloned outside a block space.");
-        }
-
         var cloned = (Entity)src.Clone();
         ObjectId newId;
         try

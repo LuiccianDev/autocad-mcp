@@ -33,8 +33,7 @@ public static class LayerService
 
         return Acad.Write(ctx =>
         {
-            ObjectId id = ApplyLayerUpsert(ctx.Db, ctx.Tr, root, name, out bool ltAutoLoaded);
-            var ltr = (LayerTableRecord)ctx.Tr.GetObject(id, OpenMode.ForRead);
+            LayerTableRecord ltr = ApplyLayerUpsert(ctx.Db, ctx.Tr, root, name, out bool ltAutoLoaded);
             return SerializeLayerResult(ctx.Doc.Name, ctx.Session.Revision, ctx.Db, ctx.Tr, ltr, ltAutoLoaded);
         }, documentName: documentName);
     }
@@ -106,68 +105,93 @@ public static class LayerService
         }, documentName: documentName);
     }
 
-    internal static ObjectId ApplyLayerUpsert(Database db, Transaction tr, JsonElement spec, string name) =>
-        ApplyLayerUpsert(db, tr, spec, name, out _);
-
-    internal static ObjectId ApplyLayerUpsert(
+    internal static LayerTableRecord ApplyLayerUpsert(
         Database db,
         Transaction tr,
         JsonElement spec,
         string name,
-        out bool linetypeAutoLoaded)
+        TransactionTableCache? cache = null) =>
+        ApplyLayerUpsert(db, tr, spec, name, out _, cache);
+
+    internal static LayerTableRecord ApplyLayerUpsert(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        string name,
+        out bool linetypeAutoLoaded,
+        TransactionTableCache? cache = null)
     {
         if (!SecurityPolicy.IsValidSymbolName(name))
         {
             throw new AcadGatewayException("bad_argument", $"Invalid AutoCAD layer name '{name}'.");
         }
 
-        LayerPropertyPatch patch = ParsePropertyPatch(db, tr, spec, defaultSetCurrent: true);
+        LayerPropertyPatch patch = ParsePropertyPatch(db, tr, spec, defaultSetCurrent: true, cache);
         linetypeAutoLoaded = patch.LinetypeAutoLoaded;
         bool setCurrent = patch.SetCurrent ?? true;
 
-        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-        if (lt.Has(name) && setCurrent)
+        string trimmed = name.Trim();
+        LayerTable lt = cache is not null
+            ? cache.GetLayerTable()
+            : (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+
+        LayerTableRecord ltr;
+        if (lt.Has(trimmed))
         {
-            var existingRead = (LayerTableRecord)tr.GetObject(lt[name], OpenMode.ForRead);
-            if (existingRead.IsFrozen)
+            ltr = (LayerTableRecord)tr.GetObject(lt[trimmed], OpenMode.ForRead);
+            if (setCurrent && ltr.IsFrozen)
             {
                 throw new AcadGatewayException("bad_argument", $"Cannot set frozen layer '{name}' as current. Thaw it first.");
             }
+
+            ltr.UpgradeOpen();
+        }
+        else
+        {
+            ObjectId id = DatabaseHelpers.EnsureLayer(db, tr, trimmed, cache);
+            ltr = (LayerTableRecord)tr.GetObject(id, OpenMode.ForWrite);
         }
 
-        ObjectId id = DatabaseHelpers.EnsureLayer(db, tr, name);
-        var ltr = (LayerTableRecord)tr.GetObject(id, OpenMode.ForWrite);
         ApplyPatch(db, ltr, patch, setCurrent);
-        return id;
+        return ltr;
     }
-
-    internal static LayerTableRecord ApplyLayerState(Database db, Transaction tr, JsonElement spec, string name) =>
-        ApplyLayerState(db, tr, spec, name, out _);
 
     internal static LayerTableRecord ApplyLayerState(
         Database db,
         Transaction tr,
         JsonElement spec,
         string name,
-        out bool linetypeAutoLoaded)
+        TransactionTableCache? cache = null) =>
+        ApplyLayerState(db, tr, spec, name, out _, cache);
+
+    internal static LayerTableRecord ApplyLayerState(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        string name,
+        out bool linetypeAutoLoaded,
+        TransactionTableCache? cache = null)
     {
         if (!SecurityPolicy.IsValidSymbolName(name))
         {
             throw new AcadGatewayException("bad_argument", $"Invalid layer name '{name}'.");
         }
 
-        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-        if (!lt.Has(name))
+        LayerTable lt = cache is not null
+            ? cache.GetLayerTable()
+            : (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        string trimmed = name.Trim();
+        if (!lt.Has(trimmed))
         {
             throw new AcadGatewayException("not_found", $"Layer '{name}' does not exist in this drawing.");
         }
 
-        ObjectId id = lt[name];
+        ObjectId id = lt[trimmed];
         bool? isOn = DatabaseHelpers.GetBoolOpt(spec, "on") ?? DatabaseHelpers.GetBoolOpt(spec, "is_on");
         bool? isFrozen = DatabaseHelpers.GetBoolOpt(spec, "frozen") ?? DatabaseHelpers.GetBoolOpt(spec, "is_frozen");
         bool? isLocked = DatabaseHelpers.GetBoolOpt(spec, "locked") ?? DatabaseHelpers.GetBoolOpt(spec, "is_locked");
 
-        LayerPropertyPatch patch = ParsePropertyPatch(db, tr, spec, defaultSetCurrent: false);
+        LayerPropertyPatch patch = ParsePropertyPatch(db, tr, spec, defaultSetCurrent: false, cache);
         linetypeAutoLoaded = patch.LinetypeAutoLoaded;
         bool setCurrent = patch.SetCurrent ?? false;
 
@@ -176,14 +200,14 @@ public static class LayerService
             throw new AcadGatewayException("bad_argument", $"Cannot freeze the active layer '{name}'.");
         }
 
-        var existingRead = (LayerTableRecord)tr.GetObject(id, OpenMode.ForRead);
-        bool resultingFrozen = isFrozen ?? existingRead.IsFrozen;
+        var ltr = (LayerTableRecord)tr.GetObject(id, OpenMode.ForRead);
+        bool resultingFrozen = isFrozen ?? ltr.IsFrozen;
         if (setCurrent && resultingFrozen)
         {
             throw new AcadGatewayException("bad_argument", $"Cannot set frozen layer '{name}' as current. Thaw it first.");
         }
 
-        var ltr = (LayerTableRecord)tr.GetObject(id, OpenMode.ForWrite);
+        ltr.UpgradeOpen();
         if (isOn.HasValue) ltr.IsOff = !isOn.Value;
         if (isFrozen.HasValue) ltr.IsFrozen = isFrozen.Value;
         if (isLocked.HasValue) ltr.IsLocked = isLocked.Value;
@@ -191,11 +215,53 @@ public static class LayerService
         return ltr;
     }
 
+    internal static void PreloadLinetypes(Database db, IEnumerable<string> linetypeNames)
+    {
+        var missing = new List<string>();
+        using (Transaction openCloseTr = db.TransactionManager.StartOpenCloseTransaction())
+        {
+            var ltt = (LinetypeTable)openCloseTr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            foreach (string rawName in linetypeNames)
+            {
+                string ltTrim = rawName.Trim();
+                if (ltTrim.Length == 0 || !SecurityPolicy.IsValidLayerLinetypeName(ltTrim, out _))
+                {
+                    continue;
+                }
+
+                if (!ltt.Has(ltTrim))
+                {
+                    missing.Add(ltTrim);
+                }
+            }
+        }
+
+        foreach (string ltTrim in missing)
+        {
+            foreach (string linFile in new[] { "acadiso.lin", "acad.lin" })
+            {
+                try
+                {
+                    db.LoadLineTypeFile(ltTrim, linFile);
+                    if (TryFindLinetypeId(db, ltTrim, out _))
+                    {
+                        break;
+                    }
+                }
+                catch (Autodesk.AutoCAD.Runtime.Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Linetype '{0}' failed to load from '{1}': {2}", ltTrim, linFile, ex.Message);
+                }
+            }
+        }
+    }
+
     private static LayerPropertyPatch ParsePropertyPatch(
         Database db,
         Transaction tr,
         JsonElement spec,
-        bool defaultSetCurrent)
+        bool defaultSetCurrent,
+        TransactionTableCache? cache)
     {
         int? colorIndex = DatabaseHelpers.GetIntOpt(spec, "color_index")
             ?? DatabaseHelpers.GetIntOpt(spec, "colorIndex")
@@ -210,7 +276,7 @@ public static class LayerService
         string? linetype = DatabaseHelpers.GetStringOpt(spec, "linetype");
         if (!string.IsNullOrWhiteSpace(linetype))
         {
-            linetypeId = ResolveOrLoadLinetype(db, tr, linetype.Trim(), out autoLoaded);
+            linetypeId = ResolveOrLoadLinetype(db, tr, linetype.Trim(), out autoLoaded, cache);
         }
 
         LineWeight? lineWeightVal = ParseLineWeightOpt(spec);
@@ -265,7 +331,12 @@ public static class LayerService
         return (LineWeight)enumVal;
     }
 
-    private static ObjectId ResolveOrLoadLinetype(Database db, Transaction tr, string ltTrim, out bool autoLoaded)
+    private static ObjectId ResolveOrLoadLinetype(
+        Database db,
+        Transaction tr,
+        string ltTrim,
+        out bool autoLoaded,
+        TransactionTableCache? cache)
     {
         autoLoaded = false;
         if (!SecurityPolicy.IsValidLayerLinetypeName(ltTrim, out string? ltErr))
@@ -273,10 +344,21 @@ public static class LayerService
             throw new AcadGatewayException("bad_argument", ltErr ?? $"Invalid linetype name '{ltTrim}'.");
         }
 
-        var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
-        if (ltt.Has(ltTrim))
+        if (cache is not null)
         {
-            return ltt[ltTrim];
+            LinetypeTable ltt = cache.GetLinetypeTable();
+            if (ltt.Has(ltTrim))
+            {
+                return ltt[ltTrim];
+            }
+
+            // Missing linetypes for batch layer operations are pre-loaded before LinetypeTable is opened on ctx.Tr.
+            throw new AcadGatewayException("not_found", $"Linetype '{ltTrim}' is not loaded and could not be found in acadiso.lin or acad.lin.");
+        }
+
+        if (TryFindLinetypeId(db, ltTrim, out ObjectId existingId))
+        {
+            return existingId;
         }
 
         foreach (string linFile in new[] { "acadiso.lin", "acad.lin" })
@@ -284,10 +366,10 @@ public static class LayerService
             try
             {
                 db.LoadLineTypeFile(ltTrim, linFile);
-                if (ltt.Has(ltTrim))
+                if (TryFindLinetypeId(db, ltTrim, out ObjectId loadedId))
                 {
                     autoLoaded = true;
-                    return ltt[ltTrim];
+                    return loadedId;
                 }
             }
             catch (Autodesk.AutoCAD.Runtime.Exception ex)
@@ -297,6 +379,20 @@ public static class LayerService
         }
 
         throw new AcadGatewayException("not_found", $"Linetype '{ltTrim}' is not loaded and could not be found in acadiso.lin or acad.lin.");
+    }
+
+    private static bool TryFindLinetypeId(Database db, string ltName, out ObjectId id)
+    {
+        using Transaction openCloseTr = db.TransactionManager.StartOpenCloseTransaction();
+        var ltt = (LinetypeTable)openCloseTr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+        if (ltt.Has(ltName))
+        {
+            id = ltt[ltName];
+            return true;
+        }
+
+        id = ObjectId.Null;
+        return false;
     }
 
     private static void ApplyPatch(Database db, LayerTableRecord ltr, LayerPropertyPatch patch, bool setCurrent)
