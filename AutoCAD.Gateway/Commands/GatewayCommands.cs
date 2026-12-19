@@ -127,6 +127,8 @@ public sealed class GatewayCommands
         if (doc == null) return;
         Editor ed = doc.Editor;
 
+        ed.WriteMessage("\n>>> [WARNING] Input is echoed in plaintext to the AutoCAD command history and log file. Prefer AI_GENERATE_TOKEN to mint a 256-bit token without echoing it.\n");
+
         PromptStringOptions options = new("\n>>> Enter new security token for AI Gateway: ")
         {
             AllowSpaces = false
@@ -139,7 +141,23 @@ public sealed class GatewayCommands
             return;
         }
 
-        ApplySessionToken(ed, result.StringResult.Trim(), "SECURITY TOKEN UPDATED IN MEMORY");
+        string candidate = result.StringResult.Trim();
+        if (candidate.Length < 16)
+        {
+            ed.WriteMessage("\n>>> [ERROR] Token must be at least 16 characters long. Use AI_GENERATE_TOKEN for a 256-bit token.\n");
+            return;
+        }
+
+        foreach (char c in candidate)
+        {
+            if (char.IsControl(c))
+            {
+                ed.WriteMessage("\n>>> [ERROR] Token must not contain control characters.\n");
+                return;
+            }
+        }
+
+        ApplySessionToken(ed, candidate, "SECURITY TOKEN UPDATED IN MEMORY");
     }
 
     /// <summary>

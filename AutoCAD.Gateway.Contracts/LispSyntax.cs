@@ -1,13 +1,18 @@
+using System.Text;
+
 namespace AutoCAD.Gateway.Contracts;
 
 /// <summary>
-/// Pure lexical validator for AutoLISP expressions sent through the LISP bridge.
+/// Pure lexical validator and string escaper for AutoLISP expressions sent through the LISP bridge.
 /// </summary>
 public static class LispSyntax
 {
+    /// <summary>Maximum allowed parenthesis or list nesting depth for AutoLISP expressions and results.</summary>
+    public const int MaxNestingDepth = 64;
+
     /// <summary>
     /// Validates that an AutoLISP expression is non-empty, contains no NUL bytes,
-    /// and has balanced parentheses, strings, and inline block comments.
+    /// has balanced parentheses, strings, and inline block comments, and does not exceed <see cref="MaxNestingDepth"/>.
     /// </summary>
     /// <param name="code">AutoLISP source text to validate.</param>
     /// <returns><c>null</c> when valid; otherwise a concise diagnostic error message.</returns>
@@ -94,6 +99,10 @@ public static class LispSyntax
             if (c == '(')
             {
                 depth++;
+                if (depth > MaxNestingDepth)
+                {
+                    return $"LISP expression exceeds maximum parenthesis nesting depth of {MaxNestingDepth}.";
+                }
             }
             else if (c == ')')
             {
@@ -121,5 +130,36 @@ public static class LispSyntax
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Escapes a string as a safe AutoLISP double-quoted literal, replacing CR/LF with spaces
+    /// and stripping C0 control characters (<c>0x00..0x1F</c>, including NUL, Ctrl+C, and ESC) and DEL (<c>0x7F</c>).
+    /// </summary>
+    /// <param name="value">Raw string value to format.</param>
+    /// <returns>Quoted and escaped AutoLISP string literal.</returns>
+    public static string EscapeString(string value)
+    {
+        var sb = new StringBuilder(value.Length + 2);
+        sb.Append('"');
+        foreach (char c in value)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n':
+                case '\r': sb.Append(' '); break;
+                default:
+                    if (c >= 0x20 && c != 0x7F)
+                    {
+                        sb.Append(c);
+                    }
+                    break;
+            }
+        }
+
+        sb.Append('"');
+        return sb.ToString();
     }
 }

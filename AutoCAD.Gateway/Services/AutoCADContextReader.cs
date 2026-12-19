@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -230,8 +231,14 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             }, GatewayProtocol.WireJsonOptions);
         });
 
+    private const uint PW_RENDERFULLCONTENT = 0x00000002;
+    private const int MaxRetainedScreenshots = 20;
+
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT
@@ -252,36 +259,41 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 hwnd = doc.Window.Handle;
             }
 
-            int width;
-            int height;
-            int left;
-            int top;
+            if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out RECT rect))
+            {
+                throw new AcadGatewayException(
+                    "autocad_error",
+                    "AutoCAD window handle is unavailable for screenshot capture.");
+            }
 
-            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out RECT rect))
-            {
-                width = rect.Right - rect.Left;
-                height = rect.Bottom - rect.Top;
-                left = rect.Left;
-                top = rect.Top;
-            }
-            else
-            {
-                var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-                width = bounds.Width;
-                height = bounds.Height;
-                left = bounds.Left;
-                top = bounds.Top;
-            }
+            int width = rect.Right - rect.Left;
+            int height = rect.Bottom - rect.Top;
 
             if (width <= 0 || height <= 0)
             {
                 throw new AcadGatewayException("autocad_error", "Could not determine AutoCAD window dimensions.");
             }
 
-            using var bitmap = new Bitmap(width, height);
+            using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bitmap))
             {
-                g.CopyFromScreen(left, top, 0, 0, new Size(width, height));
+                IntPtr hdc = g.GetHdc();
+                bool captured;
+                try
+                {
+                    captured = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                }
+                finally
+                {
+                    g.ReleaseHdc(hdc);
+                }
+
+                if (!captured)
+                {
+                    throw new AcadGatewayException(
+                        "autocad_error",
+                        "Failed to capture AutoCAD window via PrintWindow (the window may be minimized or unavailable).");
+                }
             }
 
             string outputDir = Path.Combine(
@@ -298,6 +310,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             {
                 bitmap.Save(fs, ImageFormat.Png);
             }
+
+            PruneOldScreenshots(outputDir, fullPath, MaxRetainedScreenshots);
 
             string? imageBase64 = null;
             string? mimeType = null;
@@ -330,4 +344,42 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 timestamp = DateTime.UtcNow.ToString("o"),
             }, GatewayProtocol.WireJsonOptions);
         });
+
+    private static void PruneOldScreenshots(string outputDir, string newestPath, int maxRetained)
+    {
+        try
+        {
+            string[] files = Directory.GetFiles(outputDir, "*.png");
+            if (files.Length <= maxRetained)
+            {
+                return;
+            }
+
+            var toDelete = files
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .ThenByDescending(static f => f, StringComparer.OrdinalIgnoreCase)
+                .Skip(maxRetained);
+
+            foreach (string file in toDelete)
+            {
+                if (string.Equals(file, newestPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    File.Delete(file);
+                }
+                catch
+                {
+                    // Best-effort pruning; ignore locked or concurrently removed files.
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort pruning; do not fail screenshot capture if directory enumeration fails.
+        }
+    }
 }

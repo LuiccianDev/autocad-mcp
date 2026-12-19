@@ -32,8 +32,19 @@ def num(value: float) -> str:
 
 def lisp_string(value: str) -> str:
     """Escape and format a Python string as a safe AutoLISP string literal."""
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
-    return f'"{escaped}"'
+    parts: list[str] = []
+    for ch in value:
+        if ch == "\\":
+            parts.append("\\\\")
+        elif ch == '"':
+            parts.append('\\"')
+        elif ch in ("\n", "\r"):
+            parts.append(" ")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            continue
+        else:
+            parts.append(ch)
+    return f'"{"".join(parts)}"'
 
 
 def parse_points(points_str: str | None, columns: int) -> list[list[float]] | None:
