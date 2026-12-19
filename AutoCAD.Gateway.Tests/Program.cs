@@ -414,7 +414,13 @@ internal static class Program
         AssertTrue(SecurityPolicy.IntersectsBbox(0, 0, 10, 10, 5, 5, 15, 15), "Overlapping bboxes intersect");
         AssertTrue(!SecurityPolicy.IntersectsBbox(0, 0, 10, 10, 11, 11, 20, 20), "Disjoint bboxes do not intersect");
 
-        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg", out _, out _, ".dwg"), "Valid local .dwg accepted");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg", out string normDwg, out _, ".dwg"), "Valid local .dwg accepted");
+        AssertEqual(@"C:\drawings\plan.dwg", normDwg, "Standard Windows path preserved");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath("C:/dir/./plan.dwg", out string normSlash, out _, ".dwg"), "Forward-slash Windows path with '.' accepted");
+        AssertEqual(@"C:\dir\plan.dwg", normSlash, "Forward-slash path normalized with backslashes and '.' removed");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\My Work\plan v2.dwg", out string normSpaces, out _, ".dwg"), "Internal spaces in path accepted");
+        AssertEqual(@"C:\My Work\plan v2.dwg", normSpaces, "Internal spaces preserved");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\dir\plan.v1.dwg", out _, out _, ".dwg"), "Multi-dot filename accepted");
         AssertTrue(SecurityPolicy.IsValidSymbolName("ARCH-WALLS"), "Valid layer name accepted");
         AssertTrue(!SecurityPolicy.IsValidSymbolName("BAD\nLAYER"), "Control char in symbol name rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\..\secret.dwg", out _, out _, ".dwg"), "Parent traversal rejected");
@@ -422,6 +428,8 @@ internal static class Program
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg:stream", out _, out _, ".dwg"), "Alternate data stream rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\script.exe", out _, out _, ".dwg"), "Disallowed extension rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath("relative\\plan.dwg", out _, out _, ".dwg"), "Relative path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("C:plan.dwg", out _, out _, ".dwg"), "Drive-relative path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\dir\.dwg", out _, out _, ".dwg"), "Extensionless dotfile .dwg rejected");
 
         AssertEqual(200, SecurityPolicy.MaxTableRows, "Table row cap enforced at 200");
         AssertEqual(50, SecurityPolicy.MaxTableCols, "Table column cap enforced at 50");
@@ -567,6 +575,12 @@ internal static class Program
 
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\out\CON.pdf", out _, out _, ".pdf"), "Reserved CON device rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\out\nul", out _, out _), "Reserved NUL device rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\work\CON .dwg", out _, out _, ".dwg"), "Trailing-space CON device rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\work\NUL .lsp", out _, out _, ".lsp"), "Trailing-space NUL device rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\work\folder \plan.dwg", out _, out _, ".dwg"), "Trailing-space directory segment rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("C:\\work\\plan\x7f.dwg", out _, out _, ".dwg"), "DEL control char in file path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("C:\\work\\plan\u0085.dwg", out _, out _, ".dwg"), "C1 NEL control char in file path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("C:\\work\\plan.dwg\u0085", out _, out _, ".dwg"), "Trailing C1 NEL control char in file path rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\out\plan.dwg.", out _, out _, ".dwg"), "Trailing-dot segment rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"/\evil\share\test.lsp", out _, out _, ".lsp"), "Mixed /\\ UNC prefix rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"\/evil\share\test.lsp", out _, out _, ".lsp"), "Mixed \\/ UNC prefix rejected");
@@ -579,6 +593,12 @@ internal static class Program
         AssertTrue(SecurityPolicy.IsValidEntityHandle("8000000000000001"), "Unsigned 64-bit high-bit handle accepted");
         AssertTrue(!SecurityPolicy.IsValidEntityHandle("0000"), "Zero handle rejected");
         AssertTrue(SecurityPolicy.IsSafePlotStyleName("monochrome.ctb"), "Standard CTB accepted");
+        AssertTrue(SecurityPolicy.IsSafePlotStyleName("site.v1.ctb"), "Multi-dot CTB accepted");
+        AssertTrue(SecurityPolicy.IsSafePlotStyleName("Screen 100.ctb", allowSpaces: true), "Space-containing ObjectARX plot_style accepted");
+        AssertTrue(!SecurityPolicy.IsSafePlotStyleName("CON .ctb", allowSpaces: true), "Trailing-space CON plot_style rejected");
+        AssertTrue(!SecurityPolicy.IsSafePlotStyleName(".ctb"), "Extensionless dotfile .ctb rejected");
+        AssertTrue(!SecurityPolicy.IsSafePlotStyleName("mono\x7f.ctb"), "DEL control char in plot_style rejected");
+        AssertTrue(!SecurityPolicy.IsSafePlotStyleName("mono\u0085.ctb"), "C1 control char in plot_style rejected");
         AssertTrue(!SecurityPolicy.IsSafePlotStyleName(@"\\attacker\share\evil.ctb"), "UNC plot_style rejected");
         AssertTrue(!SecurityPolicy.IsSafePlotStyleName(@"\"), "Backslash pause plot_style rejected");
         AssertTrue(!SecurityPolicy.IsSafePlotStyleName("Screen 100.ctb", allowSpaces: false), "Space-containing CLI plot_style rejected");

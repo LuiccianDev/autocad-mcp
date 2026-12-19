@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Linq;
 
 namespace AutoCAD.Gateway.Contracts;
@@ -187,7 +186,7 @@ public static class SecurityPolicy
     /// <param name="allowSpaces">True when passed through typed ObjectARX parameters instead of space-delimited CLI scripts.</param>
     public static bool IsSafePlotStyleName(string? plotStyle, bool allowSpaces = false)
     {
-        if (string.IsNullOrWhiteSpace(plotStyle))
+        if (string.IsNullOrWhiteSpace(plotStyle) || HasControlChars(plotStyle))
         {
             return false;
         }
@@ -200,8 +199,7 @@ public static class SecurityPolicy
 
         foreach (char c in trimmed)
         {
-            if (c < 0x20 ||
-                c is '~' or '?' or '\\' or '/' or ':' or '"' or '<' or '>' or '|' or '*' or ';' or ',' or '=' or '`')
+            if (c is '~' or '?' or '\\' or '/' or ':' or '"' or '<' or '>' or '|' or '*' or ';' or ',' or '=' or '`')
             {
                 return false;
             }
@@ -213,13 +211,13 @@ public static class SecurityPolicy
         }
 
         int dotIdx = trimmed.IndexOf('.');
-        string stem = dotIdx >= 0 ? trimmed[..dotIdx] : trimmed;
+        string stem = (dotIdx >= 0 ? trimmed[..dotIdx] : trimmed).TrimEnd(' ');
         if (ReservedDeviceNames.Contains(stem))
         {
             return false;
         }
 
-        string ext = Path.GetExtension(trimmed);
+        string ext = GetWindowsExtension(trimmed);
         return string.Equals(ext, ".ctb", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(ext, ".stb", StringComparison.OrdinalIgnoreCase);
     }
@@ -331,10 +329,16 @@ public static class SecurityPolicy
             return false;
         }
 
+        if (HasControlChars(path))
+        {
+            error = "File path contains invalid or control characters.";
+            return false;
+        }
+
         string trimmed = path.Trim();
         foreach (char c in trimmed)
         {
-            if (c == '\0' || c < 0x20 || c is '"' or '<' or '>' or '|' or '*' or '?')
+            if (c is '"' or '<' or '>' or '|' or '*' or '?')
             {
                 error = "File path contains invalid or control characters.";
                 return false;
@@ -358,14 +362,19 @@ public static class SecurityPolicy
         string[] segments = trimmed.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
         foreach (string seg in segments)
         {
-            if (seg == ".." || seg.EndsWith('.'))
+            if (seg == ".")
             {
-                error = "Path traversal ('..') or trailing-dot segments are not permitted.";
+                continue;
+            }
+
+            if (seg == ".." || seg.EndsWith('.') || seg.EndsWith(' '))
+            {
+                error = "Path traversal ('..') or trailing-dot/space segments are not permitted.";
                 return false;
             }
 
             int dotIdx = seg.IndexOf('.');
-            string stem = dotIdx >= 0 ? seg[..dotIdx] : seg;
+            string stem = (dotIdx >= 0 ? seg[..dotIdx] : seg).TrimEnd(' ');
             if (ReservedDeviceNames.Contains(stem))
             {
                 error = $"Reserved Windows device name '{stem}' is not permitted in paths.";
@@ -377,25 +386,33 @@ public static class SecurityPolicy
             char.IsAsciiLetter(trimmed[0]) &&
             trimmed[1] == ':' &&
             trimmed[2] is '\\' or '/';
-        if (!isWinDriveAbs || !Path.IsPathFullyQualified(trimmed))
+        if (!isWinDriveAbs)
         {
             error = "File path must be an absolute local Windows path (for example C:\\folder\\file).";
             return false;
         }
 
-        try
+        string drivePrefix = $"{trimmed[0]}:\\";
+        string[] rawSegments = trimmed[3..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        List<string> normalizedSegments = new(rawSegments.Length);
+        foreach (string seg in rawSegments)
         {
-            normalized = Path.GetFullPath(trimmed);
+            if (seg == ".")
+            {
+                continue;
+            }
+
+            normalizedSegments.Add(seg);
         }
-        catch (Exception ex)
-        {
-            error = $"Invalid file path: {ex.Message}";
-            return false;
-        }
+
+        normalized = normalizedSegments.Count == 0
+            ? drivePrefix
+            : drivePrefix + string.Join('\\', normalizedSegments);
 
         if (allowedExtensions is { Length: > 0 })
         {
-            string ext = Path.GetExtension(normalized);
+            string fileName = normalizedSegments.Count > 0 ? normalizedSegments[^1] : string.Empty;
+            string ext = GetWindowsExtension(fileName);
             bool allowed = allowedExtensions.Any(e =>
                 string.Equals(e, ext, StringComparison.OrdinalIgnoreCase));
             if (!allowed)
@@ -406,5 +423,24 @@ public static class SecurityPolicy
         }
 
         return true;
+    }
+
+    private static string GetWindowsExtension(string fileName)
+    {
+        int dotIdx = fileName.LastIndexOf('.');
+        if (dotIdx <= 0)
+        {
+            return string.Empty;
+        }
+
+        for (int i = 0; i < dotIdx; i++)
+        {
+            if (fileName[i] != '.')
+            {
+                return fileName[dotIdx..];
+            }
+        }
+
+        return string.Empty;
     }
 }
