@@ -200,4 +200,32 @@ public static class PlottingPolicy
         error = null;
         return true;
     }
+
+    /// <summary>
+    /// Parses the optional <c>regen</c> boolean flag from a <c>create_viewport</c> JSON request object
+    /// (defaulting to <c>false</c> when omitted or <c>null</c>).
+    /// </summary>
+    public static bool TryParseViewportRegen(
+        JsonElement root,
+        out bool regen,
+        out string? error)
+    {
+        regen = false;
+        error = null;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("regen", out JsonElement prop) ||
+            prop.ValueKind == JsonValueKind.Null)
+        {
+            return true;
+        }
+
+        if (prop.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            error = "Parameter 'regen' must be a JSON boolean.";
+            return false;
+        }
+
+        regen = prop.GetBoolean();
+        return true;
+    }
 }

@@ -243,8 +243,9 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
     }
 
     /// <inheritdoc/>
-    public Task<string> CaptureScreenshotAsync(bool inline = false) =>
-        Acad.RunOnDocumentAsync((doc, _) =>
+    public async Task<string> CaptureScreenshotAsync(bool inline = false)
+    {
+        (Bitmap bitmap, int width, int height) = await Acad.RunOnDocumentAsync((doc, _) =>
         {
             IntPtr hwnd = Autodesk.AutoCAD.ApplicationServices.Application.MainWindow?.Handle ?? IntPtr.Zero;
             if (hwnd == IntPtr.Zero && doc.Window != null)
@@ -252,37 +253,53 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 hwnd = doc.Window.Handle;
             }
 
-            int width;
-            int height;
+            int captureWidth;
+            int captureHeight;
             int left;
             int top;
 
             if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out RECT rect))
             {
-                width = rect.Right - rect.Left;
-                height = rect.Bottom - rect.Top;
+                captureWidth = rect.Right - rect.Left;
+                captureHeight = rect.Bottom - rect.Top;
                 left = rect.Left;
                 top = rect.Top;
             }
             else
             {
                 var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-                width = bounds.Width;
-                height = bounds.Height;
+                captureWidth = bounds.Width;
+                captureHeight = bounds.Height;
                 left = bounds.Left;
                 top = bounds.Top;
             }
 
-            if (width <= 0 || height <= 0)
+            if (captureWidth <= 0 || captureHeight <= 0)
             {
                 throw new AcadGatewayException("autocad_error", "Could not determine AutoCAD window dimensions.");
             }
 
-            using var bitmap = new Bitmap(width, height);
-            using (var g = Graphics.FromImage(bitmap))
+            var captured = new Bitmap(captureWidth, captureHeight);
+            try
             {
-                g.CopyFromScreen(left, top, 0, 0, new Size(width, height));
+                using (var g = Graphics.FromImage(captured))
+                {
+                    g.CopyFromScreen(left, top, 0, 0, new Size(captureWidth, captureHeight));
+                }
+
+                // Transfer sole ownership of the GDI+ Bitmap to the background task.
+                return (captured, captureWidth, captureHeight);
             }
+            catch
+            {
+                captured.Dispose();
+                throw;
+            }
+        }).ConfigureAwait(false);
+
+        return await Task.Run(() =>
+        {
+            using Bitmap ownedBitmap = bitmap;
 
             string outputDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -294,40 +311,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             string suffix = Guid.NewGuid().ToString("N")[..4];
             string fileName = $"autocad_capture_{DateTime.UtcNow:yyyyMMdd_HHmmss_fff}_{suffix}.png";
             string fullPath = Path.Combine(outputDir, fileName);
-            using (var fs = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-            {
-                bitmap.Save(fs, ImageFormat.Png);
-            }
 
-            string? imageBase64 = null;
-            string? mimeType = null;
-            string? inlineOmittedReason = null;
-            if (inline)
-            {
-                long byteLength = new FileInfo(fullPath).Length;
-                if (byteLength <= SecurityPolicy.MaxScreenshotInlineBytes)
-                {
-                    byte[] pngBytes = File.ReadAllBytes(fullPath);
-                    imageBase64 = Convert.ToBase64String(pngBytes);
-                    mimeType = "image/png";
-                }
-                else
-                {
-                    inlineOmittedReason = $"Screenshot size ({byteLength} bytes) exceeds inline cap ({SecurityPolicy.MaxScreenshotInlineBytes} bytes).";
-                }
-            }
-
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                file_path = fullPath.Replace('\\', '/'),
+            return GatewayIoHelpers.WriteAndSerializeScreenshot(
+                stream => ownedBitmap.Save(stream, ImageFormat.Png),
+                fullPath,
                 width,
                 height,
-                mime_type = mimeType,
-                image_base64 = imageBase64,
-                inline_omitted_reason = inlineOmittedReason,
-                timestamp = DateTime.UtcNow.ToString("o"),
-            }, GatewayProtocol.WireJsonOptions);
-        });
+                inline);
+        }).ConfigureAwait(false);
+    }
 }

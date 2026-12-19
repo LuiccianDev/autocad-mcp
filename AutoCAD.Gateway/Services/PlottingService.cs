@@ -69,6 +69,42 @@ public static class PlottingService
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
+        // Phase 1 (UI thread): validate document, writability, plot state, layout, and PlotInfo before touching disk.
+        await MainThread.InCommandContextAsync(() =>
+        {
+            Document doc = Acad.ActiveDocument;
+            Acad.EnsureActiveDocument(doc, documentName, "PDF plotting");
+
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
+            Acad.ValidateWritable(doc, session, requireIdle: false, expectedRevision: expectedRevision);
+
+            if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
+            {
+                throw new AcadGatewayException("busy", "Another AutoCAD plot job is currently in progress.");
+            }
+
+            (PlotSettings psOverride, PlotInfo pi, _, _) = BuildValidatedPlotInfo(
+                doc,
+                cleanLayout,
+                requestedPaper,
+                requestedOrientation,
+                requestedStyle);
+            using (psOverride)
+            using (pi)
+            {
+                return true;
+            }
+        }, preflight: () => Acad.EnsureQuiescent(Acad.ActiveDocument), timeoutMs: 60_000).ConfigureAwait(false);
+
+        // Phase 2 (background thread): mutate disk and probe exclusive PDF lock only after all validations passed.
+        PlotTargetProbeResult probe = await Task.Run(() =>
+            GatewayIoHelpers.PreparePlotTarget(normPdf, DatabaseHelpers.EnsureNoReparsePoints)).ConfigureAwait(false);
+        if (!probe.Succeeded)
+        {
+            throw new AcadGatewayException(probe.ErrorCode!, probe.ErrorMessage!);
+        }
+
+        // Phase 3 (UI thread): re-verify quiescence, revision, and PlotFactory.ProcessPlotState, then plot.
         PlotExecutionInfo plotInfo = await MainThread.InCommandContextAsync(() =>
         {
             Document doc = Acad.ActiveDocument;
@@ -82,122 +118,48 @@ public static class PlottingService
                 throw new AcadGatewayException("busy", "Another AutoCAD plot job is currently in progress.");
             }
 
-            var warnings = new List<string>();
-            LayoutService.PageSetupSummary summary;
-            ObjectId layoutId;
-            using var psOverride = new PlotSettings(false);
+            (PlotSettings psOverride, PlotInfo pi, LayoutService.PageSetupSummary summary, List<string> warnings) =
+                BuildValidatedPlotInfo(doc, cleanLayout, requestedPaper, requestedOrientation, requestedStyle);
 
-            using (var tr = doc.TransactionManager.StartOpenCloseTransaction())
+            using (psOverride)
+            using (pi)
             {
-                var layoutDict = (DBDictionary)tr.GetObject(doc.Database.LayoutDictionaryId, OpenMode.ForRead);
-                if (!layoutDict.Contains(cleanLayout))
-                {
-                    tr.Abort();
-                    throw new AcadGatewayException("not_found", $"Layout '{cleanLayout}' does not exist in active drawing.");
-                }
-
-                layoutId = layoutDict.GetAt(cleanLayout);
-                var layout = (Layout)tr.GetObject(layoutId, OpenMode.ForRead);
-                psOverride.CopyFrom(layout);
-
-                string device = string.IsNullOrWhiteSpace(layout.PlotConfigurationName) ||
-                    string.Equals(layout.PlotConfigurationName, "None", StringComparison.OrdinalIgnoreCase)
-                    ? "DWG To PDF.pc3"
-                    : layout.PlotConfigurationName;
-                string style = !string.IsNullOrWhiteSpace(requestedStyle)
-                    ? requestedStyle
-                    : (!string.IsNullOrWhiteSpace(layout.CurrentStyleSheet) ? layout.CurrentStyleSheet : "monochrome.ctb");
-
-                if (!string.IsNullOrWhiteSpace(requestedPaper) || !string.IsNullOrWhiteSpace(requestedOrientation))
-                {
-                    string paper = !string.IsNullOrWhiteSpace(requestedPaper)
-                        ? requestedPaper
-                        : LayoutService.InferPaperSize(layout.CanonicalMediaName) ?? "A3";
-                    bool wantLand = requestedOrientation is not null
-                        ? requestedOrientation == "landscape"
-                        : LayoutService.IsEffectiveLandscape(layout);
-                    summary = LayoutService.ApplyPageSetup(psOverride, device, paper, wantLand, style, warnings);
-                }
-                else
-                {
-                    PlotSettingsValidator psv = PlotSettingsValidator.Current;
-                    if (string.Equals(layout.PlotConfigurationName, "None", StringComparison.OrdinalIgnoreCase) ||
-                        string.IsNullOrWhiteSpace(layout.PlotConfigurationName))
-                    {
-                        psv.SetPlotConfigurationName(psOverride, device, null);
-                        psv.RefreshLists(psOverride);
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(requestedStyle))
-                    {
-                        LayoutService.ApplyStyleSheetIfPresent(psv, psOverride, style, warnings);
-                    }
-
-                    summary = LayoutService.SummarizePlotSettings(psOverride);
-                }
-
-                tr.Abort();
-            }
-
-            using var pi = new PlotInfo { Layout = layoutId, OverrideSettings = psOverride };
-            var piv = new PlotInfoValidator { MediaMatchingPolicy = MatchingPolicy.MatchEnabled };
-            piv.Validate(pi);
-
-            // Mutate disk only after all document, layout, and PlotInfo validations have passed.
-            string? parentDir = Path.GetDirectoryName(normPdf);
-            if (!string.IsNullOrEmpty(parentDir))
-            {
-                Directory.CreateDirectory(parentDir);
-                DatabaseHelpers.EnsureNoReparsePoints(normPdf);
-            }
-
-            if (File.Exists(normPdf))
-            {
+                short prevBgPlot = Convert.ToInt16(AcApp.GetSystemVariable("BACKGROUNDPLOT"), CultureInfo.InvariantCulture);
+                AcApp.SetSystemVariable("BACKGROUNDPLOT", (short)0);
                 try
                 {
-                    using var lockProbe = new FileStream(normPdf, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    LayoutManager.Current.CurrentLayout = cleanLayout;
+                    using PlotEngine engine = PlotFactory.CreatePublishEngine();
+                    using var progress = new PlotProgressDialog(false, 1, false) { IsVisible = false };
+                    engine.BeginPlot(progress, null);
+                    engine.BeginDocument(pi, doc.Name, null, 1, true, normPdf);
+                    using var pageInfo = new PlotPageInfo();
+                    engine.BeginPage(pageInfo, pi, true, null);
+                    engine.BeginGenerateGraphics(null);
+                    engine.EndGenerateGraphics(null);
+                    engine.EndPage(null);
+                    engine.EndDocument(null);
+                    engine.EndPlot(null);
                 }
-                catch (IOException ex)
+                finally
                 {
-                    throw new AcadGatewayException("busy", $"Cannot overwrite PDF '{normPdf}' because it is open in another application: {ex.Message}");
+                    try
+                    {
+                        AcApp.SetSystemVariable("BACKGROUNDPLOT", prevBgPlot);
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Trace.TraceWarning("Failed to restore BACKGROUNDPLOT system variable: {0}", ex);
+                    }
                 }
-            }
 
-            short prevBgPlot = Convert.ToInt16(AcApp.GetSystemVariable("BACKGROUNDPLOT"), CultureInfo.InvariantCulture);
-            AcApp.SetSystemVariable("BACKGROUNDPLOT", (short)0);
-            try
-            {
-                LayoutManager.Current.CurrentLayout = cleanLayout;
-                using PlotEngine engine = PlotFactory.CreatePublishEngine();
-                using var progress = new PlotProgressDialog(false, 1, false) { IsVisible = false };
-                engine.BeginPlot(progress, null);
-                engine.BeginDocument(pi, doc.Name, null, 1, true, normPdf);
-                using var pageInfo = new PlotPageInfo();
-                engine.BeginPage(pageInfo, pi, true, null);
-                engine.BeginGenerateGraphics(null);
-                engine.EndGenerateGraphics(null);
-                engine.EndPage(null);
-                engine.EndDocument(null);
-                engine.EndPlot(null);
+                return new PlotExecutionInfo(
+                    doc.Name,
+                    session.Revision,
+                    LayoutService.InferPaperSize(summary.CanonicalMedia) ?? requestedPaper,
+                    summary,
+                    warnings);
             }
-            finally
-            {
-                try
-                {
-                    AcApp.SetSystemVariable("BACKGROUNDPLOT", prevBgPlot);
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Trace.TraceWarning("Failed to restore BACKGROUNDPLOT system variable: {0}", ex);
-                }
-            }
-
-            return new PlotExecutionInfo(
-                doc.Name,
-                session.Revision,
-                LayoutService.InferPaperSize(summary.CanonicalMedia) ?? requestedPaper,
-                summary,
-                warnings);
         }, preflight: () => Acad.EnsureQuiescent(Acad.ActiveDocument), timeoutMs: 60_000).ConfigureAwait(false);
 
         long fileBytes = await WaitForPdfReadyAsync(normPdf).ConfigureAwait(false);
@@ -259,5 +221,85 @@ public static class PlottingService
         }
 
         return File.Exists(pdfPath) ? new FileInfo(pdfPath).Length : 0L;
+    }
+
+    private static (PlotSettings PsOverride, PlotInfo PlotInfo, LayoutService.PageSetupSummary Summary, List<string> Warnings) BuildValidatedPlotInfo(
+        Document doc,
+        string cleanLayout,
+        string? requestedPaper,
+        string? requestedOrientation,
+        string? requestedStyle)
+    {
+        var warnings = new List<string>();
+        LayoutService.PageSetupSummary summary;
+        ObjectId layoutId;
+        var psOverride = new PlotSettings(false);
+        PlotInfo? pi = null;
+
+        try
+        {
+            using (var tr = doc.TransactionManager.StartOpenCloseTransaction())
+            {
+                var layoutDict = (DBDictionary)tr.GetObject(doc.Database.LayoutDictionaryId, OpenMode.ForRead);
+                if (!layoutDict.Contains(cleanLayout))
+                {
+                    tr.Abort();
+                    throw new AcadGatewayException("not_found", $"Layout '{cleanLayout}' does not exist in active drawing.");
+                }
+
+                layoutId = layoutDict.GetAt(cleanLayout);
+                var layout = (Layout)tr.GetObject(layoutId, OpenMode.ForRead);
+                psOverride.CopyFrom(layout);
+
+                string device = string.IsNullOrWhiteSpace(layout.PlotConfigurationName) ||
+                    string.Equals(layout.PlotConfigurationName, "None", StringComparison.OrdinalIgnoreCase)
+                    ? "DWG To PDF.pc3"
+                    : layout.PlotConfigurationName;
+                string style = !string.IsNullOrWhiteSpace(requestedStyle)
+                    ? requestedStyle
+                    : (!string.IsNullOrWhiteSpace(layout.CurrentStyleSheet) ? layout.CurrentStyleSheet : "monochrome.ctb");
+
+                if (!string.IsNullOrWhiteSpace(requestedPaper) || !string.IsNullOrWhiteSpace(requestedOrientation))
+                {
+                    string paper = !string.IsNullOrWhiteSpace(requestedPaper)
+                        ? requestedPaper
+                        : LayoutService.InferPaperSize(layout.CanonicalMediaName) ?? "A3";
+                    bool wantLand = requestedOrientation is not null
+                        ? requestedOrientation == "landscape"
+                        : LayoutService.IsEffectiveLandscape(layout);
+                    summary = LayoutService.ApplyPageSetup(psOverride, device, paper, wantLand, style, warnings);
+                }
+                else
+                {
+                    PlotSettingsValidator psv = PlotSettingsValidator.Current;
+                    if (string.Equals(layout.PlotConfigurationName, "None", StringComparison.OrdinalIgnoreCase) ||
+                        string.IsNullOrWhiteSpace(layout.PlotConfigurationName))
+                    {
+                        psv.SetPlotConfigurationName(psOverride, device, null);
+                        psv.RefreshLists(psOverride);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(requestedStyle))
+                    {
+                        LayoutService.ApplyStyleSheetIfPresent(psv, psOverride, style, warnings);
+                    }
+
+                    summary = LayoutService.SummarizePlotSettings(psOverride);
+                }
+
+                tr.Abort();
+            }
+
+            pi = new PlotInfo { Layout = layoutId, OverrideSettings = psOverride };
+            var piv = new PlotInfoValidator { MediaMatchingPolicy = MatchingPolicy.MatchEnabled };
+            piv.Validate(pi);
+            return (psOverride, pi, summary, warnings);
+        }
+        catch
+        {
+            pi?.Dispose();
+            psOverride.Dispose();
+            throw;
+        }
     }
 }
