@@ -117,9 +117,12 @@ def validate_local_file_path(
     if not path or not path.strip():
         return False, "", "File path cannot be empty."
 
+    if has_control_chars(path):
+        return False, "", "File path contains invalid or control characters."
+
     trimmed = path.strip()
     for ch in trimmed:
-        if ord(ch) < 0x20 or ch in ('\0', '"', '<', '>', '|', '*', '?'):
+        if ch in ('"', '<', '>', '|', '*', '?'):
             return False, "", "File path contains invalid or control characters."
 
     if trimmed.startswith(("\\\\", "//", "\\/", "/\\")):
@@ -131,9 +134,11 @@ def validate_local_file_path(
 
     segments = [s for s in trimmed.replace("/", "\\").split("\\") if s]
     for seg in segments:
-        if seg == ".." or seg.endswith("."):
-            return False, "", "Path traversal ('..') or trailing-dot segments are not permitted."
-        stem = seg.split(".", 1)[0].upper()
+        if seg == ".":
+            continue
+        if seg == ".." or seg.endswith((".", " ")):
+            return False, "", "Path traversal ('..') or trailing-dot/space segments are not permitted."
+        stem = seg.split(".", 1)[0].rstrip(" ").upper()
         if stem in _RESERVED_DEVICE_NAMES:
             return False, "", f"Reserved Windows device name '{stem}' is not permitted in paths."
 
@@ -159,7 +164,7 @@ def validate_local_file_path(
 
 def is_safe_plot_style_name(plot_style: str | None, *, allow_spaces: bool = False) -> bool:
     """Return True when plot_style is a safe .ctb or .stb filename without path or prompt injection chars."""
-    if not plot_style or not plot_style.strip():
+    if not plot_style or not plot_style.strip() or has_control_chars(plot_style):
         return False
 
     trimmed = plot_style.strip()
@@ -167,12 +172,12 @@ def is_safe_plot_style_name(plot_style: str | None, *, allow_spaces: bool = Fals
         return False
 
     for c in trimmed:
-        if ord(c) < 0x20 or c in ('~', '?', '\\', '/', ':', '"', '<', '>', '|', '*', ';', ',', '=', '`'):
+        if c in ('~', '?', '\\', '/', ':', '"', '<', '>', '|', '*', ';', ',', '=', '`'):
             return False
         if not allow_spaces and c.isspace():
             return False
 
-    stem = trimmed.split(".", 1)[0].upper()
+    stem = trimmed.split(".", 1)[0].rstrip(" ").upper()
     if stem in _RESERVED_DEVICE_NAMES:
         return False
 

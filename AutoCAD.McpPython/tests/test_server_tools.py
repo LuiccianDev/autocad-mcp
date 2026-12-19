@@ -564,11 +564,34 @@ async def test_phase5_drafting_blocks_plotting_and_civil3d_tools(monkeypatch):
 @pytest.mark.asyncio
 async def test_phase6_security_regressions(tmp_path, monkeypatch):
     from autocad_mcp.client import MAX_DESCRIPTOR_BYTES
-    from autocad_mcp.policy import is_blocked_sysvar, validate_local_file_path
+    from autocad_mcp.policy import is_blocked_sysvar, is_safe_plot_style_name, validate_local_file_path
     from autocad_mcp.server import execute_command
 
+    ok_slash, norm_slash, _ = validate_local_file_path("C:/dir/./plan.dwg", (".dwg",))
+    assert ok_slash is True and norm_slash == r"C:\dir\plan.dwg"
+    ok_spaces, norm_spaces, _ = validate_local_file_path(r"C:\My Work\plan v2.dwg", (".dwg",))
+    assert ok_spaces is True and norm_spaces == r"C:\My Work\plan v2.dwg"
+    assert validate_local_file_path(r"C:\dir\plan.v1.dwg", (".dwg",))[0] is True
+
     assert validate_local_file_path(r"C:\out\CON.pdf", (".pdf",))[0] is False
+    assert validate_local_file_path(r"C:\work\CON .dwg", (".dwg",))[0] is False
+    assert validate_local_file_path(r"C:\work\NUL .lsp", (".lsp",))[0] is False
+    assert validate_local_file_path(r"C:\work\folder \plan.dwg", (".dwg",))[0] is False
+    assert validate_local_file_path("C:\\work\\plan\x7f.dwg", (".dwg",))[0] is False
+    assert validate_local_file_path("C:\\work\\plan\x85.dwg", (".dwg",))[0] is False
+    assert validate_local_file_path("C:\\work\\plan.dwg\x85", (".dwg",))[0] is False
+    assert validate_local_file_path(r"C:\dir\.dwg", (".dwg",))[0] is False
+    assert validate_local_file_path("C:plan.dwg", (".dwg",))[0] is False
     assert validate_local_file_path(r"C:\out\plan.dwg.", (".dwg",))[0] is False
+
+    assert is_safe_plot_style_name("monochrome.ctb") is True
+    assert is_safe_plot_style_name("site.v1.ctb") is True
+    assert is_safe_plot_style_name("Screen 100.ctb", allow_spaces=True) is True
+    assert is_safe_plot_style_name("Screen 100.ctb", allow_spaces=False) is False
+    assert is_safe_plot_style_name("CON .ctb", allow_spaces=True) is False
+    assert is_safe_plot_style_name(".ctb") is False
+    assert is_safe_plot_style_name("mono\x7f.ctb") is False
+    assert is_safe_plot_style_name("mono\x85.ctb") is False
     assert is_blocked_sysvar("_.secureload") is True
     assert is_blocked_sysvar("LOGFILENAME") is True
 
