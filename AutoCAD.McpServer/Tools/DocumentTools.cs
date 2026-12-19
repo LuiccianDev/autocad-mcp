@@ -57,7 +57,7 @@ public sealed class DocumentTools
         {
             if (!SecurityPolicy.ValidateLocalFilePath(template, out string norm, out string? err, ".dwt"))
             {
-                return CadFormat.Error(err ?? "Invalid template path.");
+                return CadFormat.Error(err ?? "Invalid template path.", code: "invalid_path");
             }
 
             validatedTemplate = norm;
@@ -74,7 +74,7 @@ public sealed class DocumentTools
     {
         if (!SecurityPolicy.ValidateLocalFilePath(filePath, out string norm, out string? err, ".dwg"))
         {
-            return CadFormat.Error(err ?? "Invalid drawing path.");
+            return CadFormat.Error(err ?? "Invalid drawing path.", code: "invalid_path");
         }
 
         string payload = JsonSerializer.Serialize(new { file_path = norm, read_only = readOnly });
@@ -110,7 +110,7 @@ public sealed class DocumentTools
         {
             if (!SecurityPolicy.ValidateLocalFilePath(saveAs, out string norm, out string? err, ".dwg"))
             {
-                return CadFormat.Error(err ?? "Invalid 'saveAs' path.");
+                return CadFormat.Error(err ?? "Invalid 'saveAs' path.", code: "invalid_path");
             }
 
             validatedSaveAs = norm;
@@ -138,7 +138,7 @@ public sealed class DocumentTools
 
         if (SecurityPolicy.IsBlockedSystemVariable(name))
         {
-            return Task.FromResult(CadFormat.Error($"Access to security-sensitive system variable '{name.Trim()}' is blocked."));
+            return Task.FromResult(CadFormat.Error($"Access to security-sensitive system variable '{name.Trim()}' is blocked.", code: "forbidden"));
         }
 
         return _gatewayClient.GetContextAsync($"sysvar?name={Uri.EscapeDataString(name.Trim())}");
@@ -161,7 +161,7 @@ public sealed class DocumentTools
 
         if (SecurityPolicy.IsBlockedSystemVariable(name))
         {
-            return Task.FromResult(CadFormat.Error($"Modifying security-sensitive system variable '{name.Trim()}' is blocked."));
+            return Task.FromResult(CadFormat.Error($"Modifying security-sensitive system variable '{name.Trim()}' is blocked.", code: "forbidden"));
         }
 
         string payload = JsonSerializer.Serialize(new { name = name.Trim(), value = value ?? string.Empty, document });
