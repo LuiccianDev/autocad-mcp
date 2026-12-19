@@ -1,5 +1,7 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -248,7 +250,10 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
             try
             {
                 using HttpRequestMessage request = CreateRequest(method, baseUri, endpoint, token, jsonPayload);
-                using HttpResponseMessage response = await _httpClient.SendAsync(request, timeoutCts.Token);
+                using HttpResponseMessage response = await _httpClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    timeoutCts.Token);
 
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
@@ -259,7 +264,25 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                     }
                 }
 
-                string body = await response.Content.ReadAsStringAsync(timeoutCts.Token);
+                long? contentLength = response.Content.Headers.ContentLength;
+                if (contentLength.HasValue && contentLength.Value > GatewayProtocol.MaxBodyBytes)
+                {
+                    return ErrorEnvelope(
+                        "response_too_large",
+                        $"Gateway response exceeded maximum allowed size of {GatewayProtocol.MaxBodyBytes} bytes.");
+                }
+
+                string? body = await ReadBoundedResponseBodyAsync(
+                    response.Content,
+                    GatewayProtocol.MaxBodyBytes,
+                    timeoutCts.Token);
+                if (body is null)
+                {
+                    return ErrorEnvelope(
+                        "response_too_large",
+                        $"Gateway response exceeded maximum allowed size of {GatewayProtocol.MaxBodyBytes} bytes.");
+                }
+
                 if (!string.IsNullOrWhiteSpace(body))
                 {
                     if (!response.IsSuccessStatusCode && !IsValidJsonObject(body))
@@ -308,6 +331,72 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         }
 
         return ErrorEnvelope("gateway_unreachable", $"Failed to connect to AutoCAD Gateway at {lastUri}.");
+    }
+
+    private static async Task<string?> ReadBoundedResponseBodyAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(cancellationToken);
+        int initialCapacity = content.Headers.ContentLength is > 0 and <= int.MaxValue
+            ? (int)Math.Min(content.Headers.ContentLength.Value, maxBytes)
+            : 4096;
+
+        using var bufferStream = new MemoryStream(initialCapacity);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
+        try
+        {
+            int totalRead = 0;
+            while (true)
+            {
+                int toRead = Math.Min(81920, (maxBytes - totalRead) + 1);
+                int read = await stream.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                if (read > maxBytes - totalRead)
+                {
+                    return null;
+                }
+
+                bufferStream.Write(chunk, 0, read);
+                totalRead += read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+
+        if (bufferStream.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        Encoding encoding = ResolveResponseEncoding(content.Headers.ContentType?.CharSet);
+        bufferStream.Position = 0;
+        using var reader = new StreamReader(bufferStream, encoding, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
+    private static Encoding ResolveResponseEncoding(string? charSet)
+    {
+        if (string.IsNullOrWhiteSpace(charSet))
+        {
+            return Encoding.UTF8;
+        }
+
+        try
+        {
+            return Encoding.GetEncoding(charSet.Trim().Trim('"'));
+        }
+        catch (ArgumentException)
+        {
+            return Encoding.UTF8;
+        }
     }
 
     private static bool IsValidJsonObject(string raw)

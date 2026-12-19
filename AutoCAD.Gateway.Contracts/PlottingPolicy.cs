@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Text.Json;
 
 namespace AutoCAD.Gateway.Contracts;
@@ -99,6 +100,12 @@ public static class PlottingPolicy
             }
 
             error = $"Unknown 'view_direction' preset '{trimmed}'. Expected: top, bottom, front, back, left, right, sw_iso, se_iso, ne_iso, nw_iso, or a [dx, dy, dz] array.";
+            return false;
+        }
+
+        if (Encoding.UTF8.GetByteCount(raw) > GatewayProtocol.MaxBodyBytes)
+        {
+            error = $"'view_direction' JSON input exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).";
             return false;
         }
 

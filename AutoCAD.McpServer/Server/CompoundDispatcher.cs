@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoCAD.Gateway.Contracts;
 using AutoCAD.McpServer.Tools;
 
 namespace AutoCAD.McpServer.Server;
@@ -245,6 +247,12 @@ internal sealed class CompoundDispatcher
         if (value.ValueKind == JsonValueKind.String)
         {
             string rawJson = value.GetString() ?? string.Empty;
+            if (Encoding.UTF8.GetByteCount(rawJson) > GatewayProtocol.MaxBodyBytes)
+            {
+                error = $"'params' JSON string exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).";
+                return false;
+            }
+
             try
             {
                 using var doc = JsonDocument.Parse(rawJson);

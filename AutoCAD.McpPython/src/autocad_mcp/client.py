@@ -18,6 +18,7 @@ import httpx
 DEFAULT_PORT = 5055
 TOKEN_HEADER = "X-Gateway-Token"
 MAX_DESCRIPTOR_BYTES = 16 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 STILL_ACTIVE = 259
 WAIT_TIMEOUT = 0x00000102
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -403,17 +404,37 @@ class AutoCADGatewayClient:
             client = await self._get_http_client()
 
             try:
+                request_kwargs: dict[str, Any] = {"headers": headers, "timeout": effective_timeout}
                 if is_post:
-                    res = await client.post(url, headers=headers, json=json_body, timeout=effective_timeout)
-                else:
-                    res = await client.get(url, headers=headers, timeout=effective_timeout)
+                    request_kwargs["json"] = json_body
 
-                if res.status_code in (401, 403):
-                    self.invalidate_discovery_cache()
-                    if not is_post and attempt + 1 < max_attempts:
-                        continue
+                async with client.stream(method.upper(), url, **request_kwargs) as res:
+                    if res.status_code in (401, 403):
+                        self.invalidate_discovery_cache()
+                        if not is_post and attempt + 1 < max_attempts:
+                            continue
 
-                return True, res.status_code, res.text, base_url
+                    content_length_raw = res.headers.get("content-length")
+                    if content_length_raw is not None:
+                        try:
+                            if int(content_length_raw.strip()) > MAX_RESPONSE_BYTES:
+                                return False, None, "response_too_large", base_url
+                        except ValueError:
+                            pass
+
+                    chunks = bytearray()
+                    async for chunk in res.aiter_bytes():
+                        if len(chunks) + len(chunk) > MAX_RESPONSE_BYTES:
+                            return False, None, "response_too_large", base_url
+                        chunks.extend(chunk)
+
+                    encoding = res.encoding or "utf-8"
+                    try:
+                        text = chunks.decode(encoding, errors="replace")
+                    except LookupError:
+                        text = chunks.decode("utf-8", errors="replace")
+
+                    return True, res.status_code, text, base_url
             except httpx.ConnectError:
                 self.invalidate_discovery_cache()
                 if not is_post and attempt + 1 < max_attempts:
@@ -477,6 +498,11 @@ class AutoCADGatewayClient:
                     f"Could not connect to AutoCAD Gateway at {base_url}. Ensure AutoCAD is open and AI_START_SERVER has been started.",
                     hint="Start AutoCAD and run AI_START_SERVER, then retry ping_gateway.",
                 )
+            if text == "response_too_large":
+                return self._error_envelope(
+                    "response_too_large",
+                    f"Gateway response exceeded maximum allowed size of {MAX_RESPONSE_BYTES} bytes.",
+                )
             return self._error_envelope("gateway_error", f"Gateway communication error: {text}")
 
         return self._normalize_response(endpoint, status_code, text)
@@ -490,6 +516,11 @@ class AutoCADGatewayClient:
                     "gateway_unreachable",
                     f"Connection failed to AutoCAD Gateway at {base_url}. Ensure AutoCAD is open and AI_START_SERVER is active.",
                     hint="Start AutoCAD and run AI_START_SERVER, then retry.",
+                )
+            if text == "response_too_large":
+                return self._error_envelope(
+                    "response_too_large",
+                    f"Gateway response exceeded maximum allowed size of {MAX_RESPONSE_BYTES} bytes.",
                 )
             return self._error_envelope("gateway_error", f"Error executing AutoCAD command: {text}")
 
@@ -528,6 +559,11 @@ class AutoCADGatewayClient:
                     "gateway_unreachable",
                     f"Could not connect to AutoCAD Gateway at {base_url}.",
                     hint="Start AutoCAD and run AI_START_SERVER, then retry.",
+                )
+            if text == "response_too_large":
+                return self._error_envelope(
+                    "response_too_large",
+                    f"Gateway response exceeded maximum allowed size of {MAX_RESPONSE_BYTES} bytes.",
                 )
             return self._error_envelope("gateway_error", f"Request to {endpoint} failed: {text}")
 

@@ -103,6 +103,13 @@ internal static class CadFormat
         string trimmed = raw.Trim();
         if (trimmed.StartsWith('['))
         {
+            if (Encoding.UTF8.GetByteCount(raw) > GatewayProtocol.MaxBodyBytes)
+            {
+                values = null;
+                error = $"JSON input exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).";
+                return false;
+            }
+
             try
             {
                 string[]? parsed = JsonSerializer.Deserialize<string[]>(trimmed);
@@ -187,6 +194,12 @@ internal static class CadFormat
         if (string.IsNullOrWhiteSpace(raw))
         {
             error = "JSON array cannot be empty.";
+            return false;
+        }
+
+        if (Encoding.UTF8.GetByteCount(raw) > GatewayProtocol.MaxBodyBytes)
+        {
+            error = $"JSON input exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).";
             return false;
         }
 

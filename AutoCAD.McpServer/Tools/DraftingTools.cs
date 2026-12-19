@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
@@ -341,12 +342,30 @@ public sealed class DraftingTools
             return Task.FromResult(CadFormat.Error($"'cellsJson' invalid: {cellsErr}"));
         }
 
+        if (cellsEl.GetArrayLength() > rows)
+        {
+            return Task.FromResult(CadFormat.Error($"'cellsJson' matrix cannot exceed rows={rows} by cols={cols}."));
+        }
+
+        foreach (JsonElement rowEl in cellsEl.EnumerateArray())
+        {
+            if (rowEl.ValueKind != JsonValueKind.Array || rowEl.GetArrayLength() > cols)
+            {
+                return Task.FromResult(CadFormat.Error($"'cellsJson' matrix cannot exceed rows={rows} by cols={cols}."));
+            }
+        }
+
         JsonElement? headersEl = null;
         if (!string.IsNullOrWhiteSpace(headersJson))
         {
             if (!CadFormat.TryParseJsonArrayElement(headersJson, out JsonElement parsedHeaders, out string? headersErr))
             {
                 return Task.FromResult(CadFormat.Error($"'headersJson' invalid: {headersErr}"));
+            }
+
+            if (parsedHeaders.GetArrayLength() > cols)
+            {
+                return Task.FromResult(CadFormat.Error($"'headersJson' cannot exceed cols={cols}."));
             }
 
             headersEl = parsedHeaders;
@@ -509,6 +528,16 @@ public sealed class DraftingTools
         if (!SecurityPolicy.IsValidEntityHandle(handle))
         {
             return Task.FromResult(CadFormat.Error($"Invalid hexadecimal handle: '{handle}'."));
+        }
+
+        if (string.IsNullOrWhiteSpace(attributesJson))
+        {
+            return Task.FromResult(CadFormat.Error("'attributesJson' must be a non-empty JSON object."));
+        }
+
+        if (Encoding.UTF8.GetByteCount(attributesJson) > GatewayProtocol.MaxBodyBytes)
+        {
+            return Task.FromResult(CadFormat.Error($"'attributesJson' exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes)."));
         }
 
         Dictionary<string, object?>? attrs;
