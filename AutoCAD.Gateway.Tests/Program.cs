@@ -3,6 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
@@ -25,6 +28,7 @@ internal static class Program
         Run("GatewayProtocol resolves ports and normalizes HTTP URLs safely", TestGatewayProtocolHelpers);
         Run("QueryCursor validates signature, document, fingerprint, bounds, TTL, and revision", TestQueryCursor);
         Run("InstanceDiscovery publishes atomically, prunes dead PIDs, and matches port", TestInstanceDiscovery);
+        Run("InstanceDiscovery enforces owner-only permissions, reparse-point checks, safe removal, and bounded reads", TestInstanceDiscoverySecurityHardening);
         Run("CommandLineState classifies idle, active prompt, dialog bit, and timeout", TestCommandLineState);
         Run("LispSyntax and GatewayProtocol validate delimiters, NUL bytes, timeouts, and error status mapping", TestLispSyntaxAndProtocol);
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
@@ -351,6 +355,159 @@ internal static class Program
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private static void TestInstanceDiscoverySecurityHardening()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "acad-gw-sec-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string instancesDir = Path.Combine(root, "instances");
+            Func<int, bool> alive = pid => pid is 201 or 202;
+
+            // 1. Publish creates directory and file with owner-only permissions
+            string published = InstanceDiscovery.Publish(new InstanceDescriptor
+            {
+                Pid = 201,
+                Port = 5151,
+                Token = "secret-token-201",
+                StartedUtc = "2026-12-18T12:00:00Z",
+                Product = "AutoCAD 2027",
+            }, instancesDir, alive);
+
+            if (OperatingSystem.IsWindows())
+            {
+                SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+                AssertTrue(currentUser is not null, "Current Windows user SID resolved");
+
+                DirectorySecurity dirSec = new DirectoryInfo(instancesDir).GetAccessControl();
+                AssertTrue(dirSec.AreAccessRulesProtected, "Windows directory ACL must be protected from inheritance");
+                AuthorizationRuleCollection dirRules = dirSec.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+                AssertTrue(dirRules.Count > 0, "Windows directory ACL has explicit rule");
+                foreach (AuthorizationRule rule in dirRules)
+                {
+                    AssertEqual(currentUser, rule.IdentityReference, "Windows directory ACL restricted to owner");
+                }
+
+                FileSecurity fileSec = new FileInfo(published).GetAccessControl();
+                AssertTrue(fileSec.AreAccessRulesProtected, "Windows file ACL must be protected from inheritance");
+                AuthorizationRuleCollection fileRules = fileSec.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+                AssertTrue(fileRules.Count > 0, "Windows file ACL has explicit rule");
+                foreach (AuthorizationRule rule in fileRules)
+                {
+                    AssertEqual(currentUser, rule.IdentityReference, "Windows file ACL restricted to owner");
+                }
+            }
+            else
+            {
+                const UnixFileMode expectedDirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                const UnixFileMode expectedFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                AssertEqual(expectedDirMode, File.GetUnixFileMode(instancesDir), "POSIX directory created with 0700");
+                AssertEqual(expectedFileMode, File.GetUnixFileMode(published), "POSIX descriptor created with 0600");
+
+                // Pre-existing permissive directory must be tightened to 0700 on Publish
+                File.SetUnixFileMode(instancesDir, expectedDirMode | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                InstanceDiscovery.Publish(new InstanceDescriptor
+                {
+                    Pid = 202,
+                    Port = 5152,
+                    Token = "secret-token-202",
+                    StartedUtc = "2026-12-18T12:01:00Z",
+                }, instancesDir, alive);
+                AssertEqual(expectedDirMode, File.GetUnixFileMode(instancesDir), "Pre-existing POSIX directory tightened to 0700");
+            }
+
+            // 2. Bounded streaming read rejects streams exceeding MaxDescriptorBytes and strips UTF-8 BOM
+            MethodInfo? readBounded = typeof(InstanceDiscovery).GetMethod(
+                "TryReadBoundedUtf8",
+                BindingFlags.NonPublic | BindingFlags.Static,
+                [typeof(Stream), typeof(int), typeof(string).MakeByRefType()]);
+            AssertTrue(readBounded is not null, "TryReadBoundedUtf8 helper exists");
+
+            using (var exactStream = new MemoryStream(Encoding.UTF8.GetBytes("{\"ok\":true}")))
+            {
+                object?[] args = [exactStream, 11, null];
+                bool ok = (bool)readBounded!.Invoke(null, args)!;
+                AssertTrue(ok, "Stream exactly at maxBytes accepted");
+                AssertEqual("{\"ok\":true}", (string)args[2]!, "Exact stream content preserved");
+            }
+
+            using (var bomStream = new MemoryStream([0xEF, 0xBB, 0xBF, (byte)'{', (byte)'}']))
+            {
+                object?[] args = [bomStream, 16, null];
+                bool ok = (bool)readBounded!.Invoke(null, args)!;
+                AssertTrue(ok, "UTF-8 BOM stream accepted");
+                AssertEqual("{}", (string)args[2]!, "UTF-8 BOM stripped");
+            }
+
+            using (var overStream = new MemoryStream(new byte[InstanceDiscovery.MaxDescriptorBytes + 1]))
+            {
+                object?[] args = [overStream, (int)InstanceDiscovery.MaxDescriptorBytes, null];
+                bool ok = (bool)readBounded!.Invoke(null, args)!;
+                AssertTrue(!ok, "Stream exceeding MaxDescriptorBytes rejected");
+            }
+
+            // 3. Symlink / reparse-point protections for Publish, Remove, and FindNewestLive
+            string realSub = Path.Combine(root, "real-sub");
+            Directory.CreateDirectory(realSub);
+            string nestedReal = Path.Combine(realSub, "nested");
+            Directory.CreateDirectory(nestedReal);
+            string linkDir = Path.Combine(root, "link-dir");
+            bool symlinksSupported = true;
+            try
+            {
+                Directory.CreateSymbolicLink(linkDir, realSub);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                symlinksSupported = false;
+            }
+            catch (IOException)
+            {
+                symlinksSupported = false;
+            }
+
+            if (symlinksSupported)
+            {
+                AssertThrows<IOException>(
+                    () => InstanceDiscovery.Publish(new InstanceDescriptor { Pid = 201, Port = 5151, Token = "tok" }, linkDir, alive),
+                    "Publish rejects symlinked leaf directory");
+
+                AssertThrows<IOException>(
+                    () => InstanceDiscovery.Publish(new InstanceDescriptor { Pid = 201, Port = 5151, Token = "tok" }, Path.Combine(linkDir, "nested"), alive),
+                    "Publish rejects symlinked ancestor directory");
+
+                string decoy = Path.Combine(root, "decoy.txt");
+                File.WriteAllText(decoy, "do-not-overwrite", Encoding.UTF8);
+                string targetLink = Path.Combine(instancesDir, "203.json");
+                File.CreateSymbolicLink(targetLink, decoy);
+
+                AssertThrows<IOException>(
+                    () => InstanceDiscovery.Publish(new InstanceDescriptor { Pid = 203, Port = 5153, Token = "tok-203" }, instancesDir, _ => true),
+                    "Publish rejects symlinked target descriptor");
+                AssertEqual("do-not-overwrite", File.ReadAllText(decoy, Encoding.UTF8), "Decoy file untouched by rejected Publish");
+
+                InstanceDiscovery.Remove(203, instancesDir);
+                AssertTrue(File.Exists(decoy), "Remove does not delete symlink target");
+                AssertTrue(File.ResolveLinkTarget(targetLink, returnFinalTarget: false) is not null, "Remove skips symlinked descriptor file");
+
+                string realDesc = Path.Combine(nestedReal, "204.json");
+                File.WriteAllText(realDesc, "{\"pid\":204,\"port\":5154,\"token\":\"tok-204\",\"started_utc\":\"2026-12-18T12:00:00Z\"}", Encoding.UTF8);
+                AssertTrue(InstanceDiscovery.FindNewestLive(linkDir, _ => true) is null, "FindNewestLive rejects symlinked directory");
+                AssertTrue(InstanceDiscovery.FindNewestLive(Path.Combine(linkDir, "nested"), _ => true) is null, "FindNewestLive rejects symlinked ancestor directory");
+
+                InstanceDiscovery.Remove(204, Path.Combine(linkDir, "nested"));
+                AssertTrue(File.Exists(realDesc), "Remove skips deletion through symlinked ancestor directory");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
             }
         }
     }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -18,6 +18,8 @@ import httpx
 DEFAULT_PORT = 5055
 TOKEN_HEADER = "X-Gateway-Token"
 MAX_DESCRIPTOR_BYTES = 16 * 1024
+PID_REUSE_GRACE_SECONDS = 5
+_WINDOWS_EPOCH_OFFSET_TICKS = 116_444_736_000_000_000
 STILL_ACTIVE = 259
 WAIT_TIMEOUT = 0x00000102
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -26,16 +28,31 @@ PROCESS_SYNCHRONIZE = 0x00100000
 if sys.platform == "win32":
     from ctypes import wintypes
 
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", wintypes.DWORD),
+            ("dwHighDateTime", wintypes.DWORD),
+        ]
+
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+    ]
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
     _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
 else:
+    _FILETIME = None
     _kernel32 = None
 
 
@@ -89,7 +106,10 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
+_DEFAULT_IS_PID_ALIVE = is_pid_alive
+
+
+def _try_parse_started_utc(raw: Any) -> datetime | None:
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
         if text.endswith("Z"):
@@ -100,8 +120,82 @@ def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
         except ValueError:
-            pass
+            return None
+    return None
+
+
+def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
+    parsed = _try_parse_started_utc(raw)
+    if parsed is not None:
+        return parsed
     return datetime.fromtimestamp(fallback_mtime, tz=timezone.utc)
+
+
+def _get_process_start_time_utc(pid: int) -> datetime | None:
+    """Return the live process start time in UTC when supported by the OS, else None."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+
+    if sys.platform == "win32" and _kernel32 is not None and _FILETIME is not None:
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = _FILETIME()
+            exit_t = _FILETIME()
+            kernel_t = _FILETIME()
+            user_t = _FILETIME()
+            if not _kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return None
+            ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            unix_seconds = (ticks - _WINDOWS_EPOCH_OFFSET_TICKS) / 10_000_000
+            return datetime.fromtimestamp(unix_seconds, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    if sys.platform.startswith("linux"):
+        try:
+            clk_tck = os.sysconf("SC_CLK_TCK")
+            if clk_tck <= 0:
+                return None
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as stat_fh:
+                stat_text = stat_fh.read()
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                return None
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) <= 19:
+                return None
+            start_ticks = int(fields[19])
+            btime: int | None = None
+            with open("/proc/stat", "r", encoding="utf-8") as proc_stat_fh:
+                for line in proc_stat_fh:
+                    if line.startswith("btime "):
+                        btime = int(line.split()[1])
+                        break
+            if btime is None:
+                return None
+            return datetime.fromtimestamp(btime + (start_ticks / clk_tck), tz=timezone.utc)
+        except (OSError, ValueError, OverflowError):
+            return None
+
+    return None
+
+
+def _is_stale_reused_pid(pid: int, descriptor_started_utc: datetime) -> bool:
+    """Return True if the live process started more than 5 seconds after started_utc."""
+    proc_start = _get_process_start_time_utc(pid)
+    if proc_start is None:
+        return False
+    return proc_start > descriptor_started_utc + timedelta(seconds=PID_REUSE_GRACE_SECONDS)
 
 
 def _valid_port(value: Any) -> int | None:
@@ -117,16 +211,90 @@ def _valid_port(value: Any) -> int | None:
     return None
 
 
+def _is_stat_reparse_point(st: os.stat_result) -> bool:
+    if stat_mod.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
 def _is_reparse_point(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
         st = os.lstat(path)
-        attrs = getattr(st, "st_file_attributes", 0)
-        reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        return bool(attrs & reparse_flag)
+        return _is_stat_reparse_point(st)
     except OSError:
         return True
+
+
+def _has_reparse_point_in_path(path: Path) -> bool:
+    try:
+        current = Path(os.path.abspath(path))
+    except OSError:
+        return True
+
+    while True:
+        parent = current.parent
+        if parent == current:
+            break
+        try:
+            st = os.lstat(current)
+            if _is_stat_reparse_point(st):
+                return True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        current = parent
+
+    return False
+
+
+def _read_descriptor_file(path: Path) -> tuple[str, float] | None:
+    """Safely open and read a bounded descriptor file without following links or blocking on FIFOs."""
+    if os.name != "nt":
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return None
+
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat_mod.S_ISREG(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or st.st_size > MAX_DESCRIPTOR_BYTES
+            ):
+                os.close(fd)
+                return None
+            fh = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            return None
+
+        try:
+            with fh:
+                raw_bytes = fh.read(MAX_DESCRIPTOR_BYTES + 1)
+            if len(raw_bytes) > MAX_DESCRIPTOR_BYTES:
+                return None
+            return raw_bytes.decode("utf-8-sig"), st.st_mtime
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    if _is_reparse_point(path):
+        return None
+    try:
+        st = os.lstat(path)
+        if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_DESCRIPTOR_BYTES:
+            return None
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_DESCRIPTOR_BYTES + 1)
+        if len(raw_bytes) > MAX_DESCRIPTOR_BYTES:
+            return None
+        return raw_bytes.decode("utf-8-sig"), st.st_mtime
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def _normalize_http_url(raw: str | None) -> tuple[str, int | None] | None:
@@ -160,32 +328,31 @@ def discover_live_instance(
     """Return the newest valid live Gateway instance descriptor (optionally filtered by port)."""
     directory = Path(instance_dir) if instance_dir is not None else get_instance_directory()
     try:
-        if not directory.exists() or not directory.is_dir() or _is_reparse_point(directory):
+        if not directory.exists() or not directory.is_dir() or _has_reparse_point_in_path(directory):
             return None
         entries = list(directory.glob("*.json"))
     except OSError:
         return None
 
     probe = pid_alive_fn or is_pid_alive
+    check_pid_reuse = pid_alive_fn is None and probe is _DEFAULT_IS_PID_ALIVE
     candidates: list[tuple[datetime, dict[str, Any]]] = []
 
     for path in entries:
-        if not (path.stem.isascii() and path.stem.isdigit()) or _is_reparse_point(path):
+        if not (path.stem.isascii() and path.stem.isdigit()):
             continue
         pid = int(path.stem)
         if not probe(pid):
             continue
 
+        read_result = _read_descriptor_file(path)
+        if read_result is None:
+            continue
+        raw_text, mtime = read_result
+
         try:
-            stat_res = os.lstat(path)
-            if stat_res.st_size > MAX_DESCRIPTOR_BYTES:
-                continue
-            with path.open("r", encoding="utf-8") as fh:
-                raw_text = fh.read(MAX_DESCRIPTOR_BYTES + 1)
-            if len(raw_text.encode("utf-8")) > MAX_DESCRIPTOR_BYTES:
-                continue
             data = json.loads(raw_text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             continue
 
         if not isinstance(data, dict):
@@ -198,7 +365,11 @@ def discover_live_instance(
         if port is None or not isinstance(token, str) or not token:
             continue
 
-        started = _parse_started_utc(data.get("started_utc"), stat_res.st_mtime)
+        parsed_started = _try_parse_started_utc(data.get("started_utc"))
+        if check_pid_reuse and parsed_started is not None and _is_stale_reused_pid(pid, parsed_started):
+            continue
+
+        started = parsed_started if parsed_started is not None else datetime.fromtimestamp(mtime, tz=timezone.utc)
         candidates.append((started, data))
 
     if not candidates:
