@@ -226,6 +226,31 @@ async def test_mcp_result_is_error_image_content_and_real_gateway_schemas(
     assert "Entities (1/12)" in entities_res.content[0].text
     assert "len:4.5" in entities_res.content[0].text
 
+    entities_no_total = adapt_tool_output(
+        "query_entities",
+        json.dumps({
+            "status": "success",
+            "ok": True,
+            "total_matched": None,
+            "has_more": True,
+            "next_cursor": "1",
+            "entities": [
+                {
+                    "handle": "1F4",
+                    "type": "Line",
+                    "layer": "WALLS",
+                    "space": "model",
+                    "geometry": {"length": 4.5},
+                }
+            ],
+        }),
+        OutputFormat.COMPACT,
+    )
+    assert "Entities (1)" in entities_no_total.content[0].text
+    assert "Entities (1/" not in entities_no_total.content[0].text
+    assert "has_more: true" in entities_no_total.content[0].text
+    assert "len:4.5" in entities_no_total.content[0].text
+
     wrapped_dict = srv._wrap_tool_for_mcp("dict_tool", lambda: {"status": "success", "ok": True, "count": 3}, OutputFormat.COMPACT)
     dict_res = await wrapped_dict()
     assert dict_res.isError is False

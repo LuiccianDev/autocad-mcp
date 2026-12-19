@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Runtime;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
 using AutoCAD.Gateway.Core.Models;
@@ -40,6 +41,7 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         Acad.Read(ctx =>
         {
             var entityCounts = new Dictionary<string, int>();
+            RXClass entityClass = DatabaseHelpers.EntityRxClass;
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
@@ -50,9 +52,29 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                RXClass? rxClass = objId.ObjectClass;
+                if (rxClass is not null)
+                {
+                    if (!rxClass.IsDerivedFrom(entityClass))
+                    {
+                        continue;
+                    }
+
+                    if (DatabaseHelpers.TryGetCachedClrTypeName(rxClass, out string? cachedType))
+                    {
+                        entityCounts[cachedType] = entityCounts.TryGetValue(cachedType, out int existingCount) ? existingCount + 1 : 1;
+                        continue;
+                    }
+                }
+
                 if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent)
                 {
                     string type = ent.GetType().Name;
+                    if (rxClass is not null)
+                    {
+                        DatabaseHelpers.CacheClrTypeName(rxClass, type);
+                    }
+
                     entityCounts[type] = entityCounts.TryGetValue(type, out int c) ? c + 1 : 1;
                 }
             }
@@ -158,12 +180,22 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         Acad.Read(ctx =>
         {
             var list = new List<TextEntityInfo>();
+            RXClass dbTextClass = DatabaseHelpers.DBTextRxClass;
+            RXClass mTextClass = DatabaseHelpers.MTextRxClass;
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
             foreach (ObjectId objId in btr)
             {
                 if (objId.IsNull || objId.IsErased)
+                {
+                    continue;
+                }
+
+                RXClass? rxClass = objId.ObjectClass;
+                if (rxClass is not null &&
+                    !rxClass.IsDerivedFrom(dbTextClass) &&
+                    !rxClass.IsDerivedFrom(mTextClass))
                 {
                     continue;
                 }
