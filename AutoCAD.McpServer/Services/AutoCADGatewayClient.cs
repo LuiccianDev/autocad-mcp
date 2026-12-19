@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -75,6 +76,7 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
     /// Resolves the active Gateway base URL and authentication token.
     /// Explicit environment variables take precedence over %LOCALAPPDATA%\AutoCAD.Gateway\instances discovery,
     /// matching by port when an explicit port or URL is provided without a token.
+    /// Throws <see cref="InvalidOperationException"/> when explicit settings are invalid or conflicting.
     /// </summary>
     public static (Uri BaseUri, string Token) ResolveEndpoint(string? instanceDirectory = null)
     {
@@ -82,28 +84,74 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         string? envPort = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_PORT");
         string? envToken = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN");
 
+        int? parsedEnvPort = null;
+        if (!string.IsNullOrWhiteSpace(envPort))
+        {
+            string trimmedPort = envPort.Trim();
+            if (!int.TryParse(trimmedPort, NumberStyles.None, CultureInfo.InvariantCulture, out int candidatePort) ||
+                candidatePort is <= 0 or > 65535)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid AUTOCAD_GATEWAY_PORT value '{trimmedPort}'. Expected an integer between 1 and 65535.");
+            }
+
+            parsedEnvPort = candidatePort;
+        }
+
+        Uri? normalizedEnvUrl = null;
+        if (!string.IsNullOrWhiteSpace(envUrl))
+        {
+            if (!GatewayProtocol.TryNormalizeHttpUrl(envUrl, out Uri? candidateUrl) || candidateUrl is null)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid AUTOCAD_GATEWAY_URL value '{envUrl.Trim()}'. Expected an absolute loopback http:// or https:// URL.");
+            }
+
+            normalizedEnvUrl = candidateUrl;
+        }
+
         Uri? explicitUri = null;
         int? explicitPort = null;
 
-        if (!string.IsNullOrWhiteSpace(envPort) &&
-            int.TryParse(envPort.Trim(), out int parsedPort) &&
-            parsedPort is > 0 and <= 65535)
+        if (parsedEnvPort.HasValue && normalizedEnvUrl is not null)
         {
-            explicitPort = parsedPort;
-            explicitUri = new Uri($"http://127.0.0.1:{parsedPort}/", UriKind.Absolute);
+            if (normalizedEnvUrl.Port != parsedEnvPort.Value)
+            {
+                throw new InvalidOperationException(
+                    $"Conflicting Gateway configuration: AUTOCAD_GATEWAY_PORT ({parsedEnvPort.Value}) does not match AUTOCAD_GATEWAY_URL port ({normalizedEnvUrl.Port}).");
+            }
+
+            explicitUri = normalizedEnvUrl;
+            explicitPort = parsedEnvPort.Value;
         }
-        else if (GatewayProtocol.TryNormalizeHttpUrl(envUrl, out Uri? normalizedUrl) && normalizedUrl is not null)
+        else if (normalizedEnvUrl is not null)
         {
-            explicitUri = normalizedUrl;
-            explicitPort = normalizedUrl.Port;
+            explicitUri = normalizedEnvUrl;
+            explicitPort = normalizedEnvUrl.Port;
+        }
+        else if (parsedEnvPort.HasValue)
+        {
+            explicitPort = parsedEnvPort.Value;
+            explicitUri = new Uri($"http://127.0.0.1:{parsedEnvPort.Value}/", UriKind.Absolute);
+        }
+
+        string? explicitToken = null;
+        if (!string.IsNullOrWhiteSpace(envToken))
+        {
+            if (!GatewayProtocol.IsValidToken(envToken))
+            {
+                throw new InvalidOperationException(
+                    "Invalid AUTOCAD_GATEWAY_TOKEN value. Token must contain only printable ASCII characters (0x21-0x7E) without whitespace or control characters.");
+            }
+
+            explicitToken = envToken;
         }
 
         InstanceDescriptor? live = null;
-        if (explicitUri is null || string.IsNullOrWhiteSpace(envToken))
+        if (explicitUri is null || explicitToken is null)
         {
             live = explicitPort.HasValue
-                ? (InstanceDiscovery.FindLiveByPort(explicitPort.Value, instanceDirectory)
-                   ?? (explicitUri is null ? InstanceDiscovery.FindNewestLive(instanceDirectory) : null))
+                ? InstanceDiscovery.FindLiveByPort(explicitPort.Value, instanceDirectory)
                 : InstanceDiscovery.FindNewestLive(instanceDirectory);
         }
 
@@ -111,9 +159,7 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
             ? new Uri($"http://127.0.0.1:{live.Port}/", UriKind.Absolute)
             : new Uri($"http://127.0.0.1:{GatewayProtocol.DefaultPort}/", UriKind.Absolute));
 
-        string token = !string.IsNullOrWhiteSpace(envToken)
-            ? envToken.Trim()
-            : (live?.Token ?? string.Empty);
+        string token = explicitToken ?? (live?.Token ?? string.Empty);
 
         return (finalUri, token);
     }
@@ -219,7 +265,13 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
 
         if (!string.IsNullOrEmpty(token))
         {
-            request.Headers.TryAddWithoutValidation(GatewayProtocol.TokenHeader, token);
+            if (!GatewayProtocol.IsValidToken(token))
+            {
+                throw new InvalidOperationException(
+                    "Invalid Gateway authentication token. Token must contain only printable ASCII characters (0x21-0x7E) without whitespace or control characters.");
+            }
+
+            request.Headers.Add(GatewayProtocol.TokenHeader, token);
         }
 
         return request;
@@ -239,7 +291,18 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            var (baseUri, token) = GetCachedOrResolveEndpoint(forceRefresh: attempt > 0);
+            Uri baseUri;
+            string token;
+            try
+            {
+                (baseUri, token) = GetCachedOrResolveEndpoint(forceRefresh: attempt > 0);
+            }
+            catch (InvalidOperationException ex)
+            {
+                InvalidateDiscoveryCache();
+                return ErrorEnvelope("config_error", ex.Message);
+            }
+
             lastUri = baseUri;
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -278,6 +341,16 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                     "http_error",
                     $"Gateway returned HTTP {(int)response.StatusCode}.",
                     detail: $"status={(int)response.StatusCode}");
+            }
+            catch (InvalidOperationException ex)
+            {
+                InvalidateDiscoveryCache();
+                return ErrorEnvelope("config_error", ex.Message);
+            }
+            catch (FormatException ex)
+            {
+                InvalidateDiscoveryCache();
+                return ErrorEnvelope("config_error", ex.Message);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {

@@ -2,10 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
+using AutoCAD.McpServer.Services;
 using static AutoCAD.Gateway.Tests.TestAssert;
 
 namespace AutoCAD.Gateway.Tests;
@@ -30,6 +34,7 @@ internal static class Program
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
+        await RunAsync("GatewayProtocol.IsValidToken, InstanceDiscovery token filtering, and AutoCADGatewayClient fail-closed config", TestFailClosedEndpointAndTokenConfigAsync);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
@@ -631,6 +636,161 @@ internal static class Program
             {
                 Directory.Delete(dir, recursive: true);
             }
+        }
+    }
+
+    private static async Task TestFailClosedEndpointAndTokenConfigAsync()
+    {
+        // 1. GatewayProtocol.IsValidToken
+        AssertTrue(GatewayProtocol.IsValidToken("valid-token_123!~"), "Visible printable ASCII token accepted");
+        AssertTrue(!GatewayProtocol.IsValidToken(null), "Null token rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken(""), "Empty token rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken(" "), "Space-only token rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tok with space"), "Embedded space rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tok\r\nX-Injected: 1"), "CRLF rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tok\nline"), "LF rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tok\t1"), "Tab rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tok\0nul"), "NUL rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tok\x7f"), "DEL rejected");
+        AssertTrue(!GatewayProtocol.IsValidToken("tök"), "Non-ASCII rejected");
+
+        // 2. InstanceDiscovery skips descriptors with malformed tokens
+        string tempDir = Path.Combine(Path.GetTempPath(), $"acad-token-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        int currentPid = Environment.ProcessId;
+        string? origUrl = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_URL");
+        string? origPort = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_PORT");
+        string? origToken = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN");
+        try
+        {
+            File.WriteAllText(
+                Path.Combine(tempDir, "101.json"),
+                "{\"pid\":101,\"port\":5101,\"token\":\"bad\\r\\nX-Evil: 1\",\"started_utc\":\"2026-11-22T12:00:00Z\"}",
+                Encoding.UTF8);
+            File.WriteAllText(
+                Path.Combine(tempDir, "102.json"),
+                "{\"pid\":102,\"port\":5102,\"token\":\"bad token\",\"started_utc\":\"2026-11-22T11:59:00Z\"}",
+                Encoding.UTF8);
+            File.WriteAllText(
+                Path.Combine(tempDir, "103.json"),
+                "{\"pid\":103,\"port\":5103,\"token\":\"t\\u00f6k\",\"started_utc\":\"2026-11-22T11:58:00Z\"}",
+                Encoding.UTF8);
+            File.WriteAllText(
+                Path.Combine(tempDir, $"{currentPid}.json"),
+                $"{{\"pid\":{currentPid},\"port\":5140,\"token\":\"valid-live-token\",\"started_utc\":\"2099-01-01T00:00:00Z\"}}",
+                Encoding.UTF8);
+
+            Func<int, bool> alive = pid => pid == currentPid || pid is 101 or 102 or 103;
+            InstanceDescriptor? discovered = InstanceDiscovery.FindNewestLive(tempDir, alive);
+            AssertTrue(discovered is not null, "Valid descriptor still discovered");
+            AssertEqual(currentPid, discovered!.Pid, "Malformed token descriptors skipped");
+            AssertEqual("valid-live-token", discovered.Token, "Valid token returned");
+
+            // 3. AutoCADGatewayClient.ResolveEndpoint behavior
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", null);
+
+            var (autoUri, autoTok) = AutoCADGatewayClient.ResolveEndpoint(tempDir);
+            AssertEqual("http://127.0.0.1:5140/", autoUri.AbsoluteUri, "Zero-config discovers live descriptor");
+            AssertEqual("valid-live-token", autoTok, "Zero-config adopts live descriptor token");
+
+            // Blank env vars preserve zero-config discovery
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "   ");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", "");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", "  ");
+            var (blankUri, blankTok) = AutoCADGatewayClient.ResolveEndpoint(tempDir);
+            AssertEqual("http://127.0.0.1:5140/", blankUri.AbsoluteUri, "Blank env vars preserve discovery");
+            AssertEqual("valid-live-token", blankTok, "Blank env vars preserve live token");
+
+            // Explicit valid port without matching descriptor must not fall back to FindNewestLive
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", "5199");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", null);
+            var (portOnlyUri, portOnlyTok) = AutoCADGatewayClient.ResolveEndpoint(tempDir);
+            AssertEqual("http://127.0.0.1:5199/", portOnlyUri.AbsoluteUri, "Explicit port honored");
+            AssertEqual(string.Empty, portOnlyTok, "Unmatched explicit port does not adopt another instance token");
+
+            // Matching port and URL accepted
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", "5060");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "http://localhost:5060");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", "explicit-token");
+            var (matchUri, matchTok) = AutoCADGatewayClient.ResolveEndpoint(tempDir);
+            AssertEqual("http://localhost:5060/", matchUri.AbsoluteUri, "Matching port and URL accepted");
+            AssertEqual("explicit-token", matchTok, "Explicit token returned");
+
+            // Conflicting port and URL fail closed
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", "5061");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "http://127.0.0.1:5060");
+            AssertThrows<InvalidOperationException>(
+                () => AutoCADGatewayClient.ResolveEndpoint(tempDir),
+                "Conflicting port and URL throws InvalidOperationException");
+
+            // Invalid port fails closed
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", "not-a-port");
+            AssertThrows<InvalidOperationException>(
+                () => AutoCADGatewayClient.ResolveEndpoint(tempDir),
+                "Invalid AUTOCAD_GATEWAY_PORT throws InvalidOperationException");
+
+            // Non-loopback or non-HTTP URL fails closed
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "http://evil.example:5055");
+            AssertThrows<InvalidOperationException>(
+                () => AutoCADGatewayClient.ResolveEndpoint(tempDir),
+                "Non-loopback AUTOCAD_GATEWAY_URL throws InvalidOperationException");
+
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "file:///C:/secret");
+            AssertThrows<InvalidOperationException>(
+                () => AutoCADGatewayClient.ResolveEndpoint(tempDir),
+                "Non-HTTP AUTOCAD_GATEWAY_URL throws InvalidOperationException");
+
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "http://127.0.0.1:0");
+            AssertThrows<InvalidOperationException>(
+                () => AutoCADGatewayClient.ResolveEndpoint(tempDir),
+                "Port 0 AUTOCAD_GATEWAY_URL throws InvalidOperationException");
+
+            // Invalid token fails closed
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "http://127.0.0.1:5060");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", "bad\r\nX-Evil: 1");
+            AssertThrows<InvalidOperationException>(
+                () => AutoCADGatewayClient.ResolveEndpoint(tempDir),
+                "CRLF AUTOCAD_GATEWAY_TOKEN throws InvalidOperationException");
+
+            // 4. SendAsync catches config error before retrying and returns config_error envelope
+            int handlerCalls = 0;
+            using var httpClient = new HttpClient(new CountingStubHandler(() => handlerCalls++));
+            var gatewayClient = new AutoCADGatewayClient(httpClient);
+            gatewayClient.InvalidateDiscoveryCache();
+
+            string rawResponse = await gatewayClient.PingGatewayAsync();
+            AssertEqual(0, handlerCalls, "HTTP handler must not be called on config_error");
+            using JsonDocument doc = JsonDocument.Parse(rawResponse);
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "config_error status");
+            AssertTrue(!doc.RootElement.GetProperty("ok").GetBoolean(), "config_error ok is false");
+            AssertEqual("config_error", doc.RootElement.GetProperty("error").GetProperty("code").GetString(), "config_error code");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", origUrl);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", origPort);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", origToken);
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private sealed class CountingStubHandler(Action onSend) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onSend();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"status\":\"success\",\"ok\":true}", Encoding.UTF8, "application/json"),
+            });
         }
     }
 
