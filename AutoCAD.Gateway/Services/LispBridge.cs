@@ -298,20 +298,9 @@ public static class LispBridge
     }
 
     private static string BuildDispatchExpression(string token) =>
-        "(progn (vl-load-com)" +
-        "((lambda (*error* _amcp_ce _amcp_v _amcp_ok)" +
-        "(setq _amcp_ce (getvar \"CMDECHO\"))" +
-        "(setvar \"CMDECHO\" 0)" +
-        $"(setq *error* (function (lambda (msg) (setvar \"CMDECHO\" _amcp_ce) (acad-mcp-err \"{token}\" (if msg (vl-princ-to-string msg) \"AutoLISP error\")) (princ))))" +
-        $"(setq _amcp_v (vl-catch-all-apply (function (lambda () (eval (read (acad-mcp-source \"{token}\")))))))" +
-        "(setvar \"CMDECHO\" _amcp_ce)" +
-        "(if (vl-catch-all-error-p _amcp_v)" +
-        $"(acad-mcp-err \"{token}\" (vl-catch-all-error-message _amcp_v))" +
-        "(progn " +
-        $"(setq _amcp_ok (vl-catch-all-apply (function (lambda () (acad-mcp-ok \"{token}\" _amcp_v)))))" +
-        "(if (vl-catch-all-error-p _amcp_ok)" +
-        $"(acad-mcp-ok \"{token}\" (vl-princ-to-string _amcp_v))))))" +
-        "*error* nil nil nil)(princ))\n";
+        LispSyntax.BuildDispatchExpression(
+            token,
+            SecurityPolicy.IsOptInEnabled(Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_ALLOW_LISP_COM")));
 
     private static object? ConvertResult(TypedValue[] values)
     {

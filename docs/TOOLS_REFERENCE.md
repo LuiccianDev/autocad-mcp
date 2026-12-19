@@ -147,7 +147,7 @@ C# Class: `AutoCAD.McpServer.Tools.DocumentTools` | Python Module: `autocad_mcp.
 | :--- | :---: | :--- | :--- |
 | `list_documents` | Yes | `GET /documents` | `()` — List open AutoCAD MDI drawings with session IDs, revisions, and Edit Guard flags. |
 | `cancel_command` | No | `POST /session/cancel` | `()` — Send `Ctrl+C` cancellation and report updated command-line state. |
-| `allow_edit_document` | Yes | `POST /session/allow-edit` | `(document=None, allow=True)` — Authorize or revoke Edit Guard management on an open drawing. |
+| `allow_edit_document` | Yes | `POST /session/allow-edit` | `(document=None, allow=True)` — Revoke Edit Guard management on an open drawing (`allow=False`). Passing `allow=True` over HTTP returns `403 edit_guard_console_only`; run `AI_ALLOW_EDIT` in AutoCAD to unlock. |
 | `new_drawing` | No | `POST /documents/new` | `(template=None)` — Create a new Gateway-managed drawing (optionally from a `.dwt` template). |
 | `open_drawing` | No | `POST /documents/open` | `(file_path, read_only=False)` — Open a local `.dwg` file without automatically bypassing Edit Guard. |
 | `activate_document` | Yes | `POST /documents/activate` | `(document)` — Switch active MDI drawing by path, unique filename, or session ID. |

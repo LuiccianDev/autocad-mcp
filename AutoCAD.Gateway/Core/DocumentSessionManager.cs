@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
+using AutoCAD.Gateway.Contracts;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace AutoCAD.Gateway.Core;
@@ -24,7 +25,7 @@ public sealed class DocumentSession : IDisposable
     /// <summary>Associated AutoCAD document instance.</summary>
     public Document Document { get; }
 
-    /// <summary>True when created via new_drawing or unlocked via allow_edit_document.</summary>
+    /// <summary>True when created via new_drawing or unlocked in AutoCAD via AI_ALLOW_EDIT.</summary>
     public bool IsManaged { get; set; }
 
     /// <summary>Monotonically incremented revision observed from AutoCAD database events.</summary>
@@ -81,14 +82,14 @@ public static class DocumentSessionManager
     private static bool _hooked;
     private static string? _lastObservedDocumentName;
     private static volatile bool _editGuardEnabled =
-        string.Equals(Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_EDIT_GUARD"), "1", StringComparison.Ordinal);
+        SecurityPolicy.IsEnabledByDefault(Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_EDIT_GUARD"));
     private static volatile bool _restrictedExecutionEnabled =
-        string.Equals(Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_RESTRICTED_MODE"), "1", StringComparison.Ordinal);
+        SecurityPolicy.IsEnabledByDefault(Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_RESTRICTED_MODE"));
 
     /// <summary>
     /// When true, mutations are rejected unless the target drawing was created by the Gateway
-    /// or explicitly unlocked with <c>allow_edit_document</c>. Defaults to false unless
-    /// AUTOCAD_GATEWAY_EDIT_GUARD=1 is set or toggled via AI_EDIT_GUARD.
+    /// or explicitly unlocked in AutoCAD via <c>AI_ALLOW_EDIT</c>. Defaults to true unless
+    /// <c>AUTOCAD_GATEWAY_EDIT_GUARD=0</c> is set or toggled via <c>AI_EDIT_GUARD</c>.
     /// </summary>
     public static bool EditGuardEnabled
     {
@@ -97,9 +98,9 @@ public static class DocumentSessionManager
     }
 
     /// <summary>
-    /// When true, raw CLI execution (<c>/execute</c>) and unrestricted AutoLISP (<c>/lisp/eval</c>)
+    /// When true, raw CLI execution (<c>/execute</c>) and AutoLISP routes (<c>/lisp/eval</c>, <c>/lisp/load</c>)
     /// are disabled with <c>403 restricted_mode</c> to preserve system-variable hardening.
-    /// Configured via <c>AUTOCAD_GATEWAY_RESTRICTED_MODE=1</c>.
+    /// Defaults to true unless <c>AUTOCAD_GATEWAY_RESTRICTED_MODE=0</c> is set or toggled via <c>AI_RESTRICTED_MODE</c>.
     /// </summary>
     public static bool RestrictedExecutionEnabled
     {

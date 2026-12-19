@@ -93,13 +93,29 @@ public sealed class GatewayCommands
         ed.WriteMessage($"\n>>> Server Status:   {status}");
         ed.WriteMessage($"\n>>> Listening URL:   http://127.0.0.1:{port}/");
         ed.WriteMessage($"\n>>> Active Token (X-Gateway-Token): {maskedToken}");
-        ed.WriteMessage($"\n>>> Edit Guard:      {(DocumentSessionManager.EditGuardEnabled ? "ENABLED (requires new_drawing or allow_edit_document)" : "DISABLED")}");
+        ed.WriteMessage($"\n>>> Edit Guard:      {(DocumentSessionManager.EditGuardEnabled ? "ENABLED (requires new_drawing or AI_ALLOW_EDIT)" : "DISABLED")}");
+        ed.WriteMessage($"\n>>> Restricted Mode: {(DocumentSessionManager.RestrictedExecutionEnabled ? "ENABLED (/execute and /lisp/* blocked)" : "DISABLED")}");
         if (!string.IsNullOrEmpty(HttpGatewayServer.Instance.InstanceFilePath))
         {
             ed.WriteMessage($"\n>>> Instance File:   {HttpGatewayServer.Instance.InstanceFilePath}");
         }
-        ed.WriteMessage("\n>>> Useful commands: AI_START_SERVER, AI_STOP_SERVER, AI_SET_TOKEN, AI_GENERATE_TOKEN, AI_EDIT_GUARD");
+        ed.WriteMessage("\n>>> Useful commands: AI_START_SERVER, AI_STOP_SERVER, AI_SHOW_CONFIG, AI_SET_TOKEN, AI_GENERATE_TOKEN, AI_ALLOW_EDIT, AI_EDIT_GUARD, AI_RESTRICTED_MODE");
         ed.WriteMessage("\n=======================================================\n");
+    }
+
+    /// <summary>
+    /// AutoCAD console command 'AI_ALLOW_EDIT' marks the active drawing as Gateway-managed
+    /// so mutating MCP requests are permitted while Edit Guard is enabled.
+    /// </summary>
+    [CommandMethod("AI_ALLOW_EDIT")]
+    public void AllowEditCommand()
+    {
+        Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
+        if (doc == null) return;
+        Editor ed = doc.Editor;
+
+        DocumentSession session = DocumentSessionManager.GetOrCreate(doc, markManaged: true);
+        ed.WriteMessage($"\n>>> [EDIT GUARD] Drawing '{doc.Name}' is now UNLOCKED for Gateway edits (session {session.Id}).\n");
     }
 
     /// <summary>
@@ -115,6 +131,22 @@ public sealed class GatewayCommands
         bool next = !DocumentSessionManager.EditGuardEnabled;
         DocumentSessionManager.EditGuardEnabled = next;
         ed.WriteMessage($"\n>>> [EDIT GUARD] Protection is now {(next ? "ENABLED" : "DISABLED")}.\n");
+    }
+
+    /// <summary>
+    /// AutoCAD console command 'AI_RESTRICTED_MODE' toggles restricted execution mode blocking
+    /// /execute, /lisp/eval, and /lisp/load without editing system environment variables.
+    /// </summary>
+    [CommandMethod("AI_RESTRICTED_MODE")]
+    public void ToggleRestrictedModeCommand()
+    {
+        Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
+        if (doc == null) return;
+        Editor ed = doc.Editor;
+
+        bool next = !DocumentSessionManager.RestrictedExecutionEnabled;
+        DocumentSessionManager.RestrictedExecutionEnabled = next;
+        ed.WriteMessage($"\n>>> [RESTRICTED MODE] Raw CLI and AutoLISP execution is now {(next ? "BLOCKED (ENABLED)" : "ALLOWED (DISABLED)")}.\n");
     }
 
     /// <summary>

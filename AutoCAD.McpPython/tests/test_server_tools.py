@@ -777,3 +777,64 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
     # Omitting space when layout_name is supplied infers paper space automatically.
     await insert_raster_image(r"C:\assets\logo.png", 10, 20, layout_name="SHEET 01")
     assert posts[-1][1]["space"] == "paper"
+
+
+@pytest.mark.asyncio
+async def test_console_only_edit_guard_and_blocked_command_responses(monkeypatch):
+    from autocad_mcp.server import allow_edit_document, execute_command
+    import autocad_mcp.server as srv
+
+    async def mock_post_json(endpoint: str, payload: dict, timeout: float = 30.0):
+        if endpoint == "session/allow-edit":
+            if payload.get("allow", True):
+                return json.dumps({
+                    "status": "error",
+                    "ok": False,
+                    "error": {
+                        "code": "edit_guard_console_only",
+                        "message": "Enabling Edit Guard write access over HTTP is disabled. Run AI_ALLOW_EDIT in AutoCAD or create a new drawing with new_drawing.",
+                    },
+                })
+            return json.dumps({
+                "status": "success",
+                "ok": True,
+                "is_managed": False,
+                "edit_guard_enabled": True,
+            })
+        if endpoint == "execute":
+            return json.dumps({
+                "status": "error",
+                "ok": False,
+                "error": {
+                    "code": "blocked_command",
+                    "message": "Gateway control commands (AI_*) cannot be executed over HTTP /execute.",
+                },
+            })
+        return '{"status": "success", "ok": true}'
+
+    async def mock_execute_command(command: str):
+        return json.dumps({
+            "status": "error",
+            "ok": False,
+            "error": {
+                "code": "blocked_command",
+                "message": "Gateway control commands (AI_*) cannot be executed over HTTP /execute.",
+            },
+        })
+
+    monkeypatch.setattr(srv.gateway, "post_json", mock_post_json)
+    monkeypatch.setattr(srv.gateway, "execute_command", mock_execute_command)
+
+    denied = json.loads(await allow_edit_document(allow=True))
+    assert denied["ok"] is False
+    assert denied["error"]["code"] == "edit_guard_console_only"
+    assert "AI_ALLOW_EDIT" in denied["error"]["message"]
+
+    revoked = json.loads(await allow_edit_document(document="Plan.dwg", allow=False))
+    assert revoked["ok"] is True
+    assert revoked["is_managed"] is False
+
+    blocked = json.loads(await execute_command("AI_EDIT_GUARD"))
+    assert blocked["ok"] is False
+    assert blocked["error"]["code"] == "blocked_command"
+

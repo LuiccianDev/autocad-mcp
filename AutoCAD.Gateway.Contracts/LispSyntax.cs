@@ -122,4 +122,25 @@ public static class LispSyntax
 
         return null;
     }
+
+    /// <summary>
+    /// Builds the AutoCAD command-loop dispatch expression used by <c>LispBridge</c>.
+    /// Omits <c>(vl-load-com)</c> unless <paramref name="allowLispCom"/> is explicitly true.
+    /// </summary>
+    public static string BuildDispatchExpression(string token, bool allowLispCom = false) =>
+        "(progn " +
+        (allowLispCom ? "(vl-load-com)" : string.Empty) +
+        "((lambda (*error* _amcp_ce _amcp_v _amcp_ok)" +
+        "(setq _amcp_ce (getvar \"CMDECHO\"))" +
+        "(setvar \"CMDECHO\" 0)" +
+        $"(setq *error* (function (lambda (msg) (setvar \"CMDECHO\" _amcp_ce) (acad-mcp-err \"{token}\" (if msg (vl-princ-to-string msg) \"AutoLISP error\")) (princ))))" +
+        $"(setq _amcp_v (vl-catch-all-apply (function (lambda () (eval (read (acad-mcp-source \"{token}\")))))))" +
+        "(setvar \"CMDECHO\" _amcp_ce)" +
+        "(if (vl-catch-all-error-p _amcp_v)" +
+        $"(acad-mcp-err \"{token}\" (vl-catch-all-error-message _amcp_v))" +
+        "(progn " +
+        $"(setq _amcp_ok (vl-catch-all-apply (function (lambda () (acad-mcp-ok \"{token}\" _amcp_v)))))" +
+        "(if (vl-catch-all-error-p _amcp_ok)" +
+        $"(acad-mcp-ok \"{token}\" (vl-princ-to-string _amcp_v))))))" +
+        "*error* nil nil nil)(princ))\n";
 }
