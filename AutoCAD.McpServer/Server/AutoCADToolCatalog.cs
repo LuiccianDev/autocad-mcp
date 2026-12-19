@@ -334,22 +334,23 @@ internal sealed class AutoCADToolCatalog
             {
                 writer.WritePropertyName(paramDesc.CanonicalName);
                 bool hasRaw = rawProperties.TryGetValue(paramDesc.ClrName, out JsonElement rawProp);
-                if (paramDesc.StructuredJson == StructuredJsonKind.None)
+                if (paramDesc.StructuredJson != StructuredJsonKind.None)
                 {
-                    if (hasRaw)
-                    {
-                        rawProp.WriteTo(writer);
-                    }
-                    else
-                    {
-                        writer.WriteStartObject();
-                        writer.WriteString("type", "string");
-                        writer.WriteEndObject();
-                    }
+                    WriteStructuredPropertySchema(writer, hasRaw ? rawProp : null, paramDesc);
+                }
+                else if (paramDesc.AcceptScalarAsString)
+                {
+                    WriteScalarAsStringPropertySchema(writer, hasRaw ? rawProp : null, paramDesc);
+                }
+                else if (hasRaw)
+                {
+                    rawProp.WriteTo(writer);
                 }
                 else
                 {
-                    WriteStructuredPropertySchema(writer, hasRaw ? rawProp : null, paramDesc);
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "string");
+                    writer.WriteEndObject();
                 }
             }
 
@@ -408,6 +409,48 @@ internal sealed class AutoCADToolCatalog
         writer.WriteEndObject();
         writer.WriteStartObject();
         writer.WriteString("type", "string");
+        writer.WriteEndObject();
+        if (paramDesc.AllowsNull)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "null");
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteScalarAsStringPropertySchema(
+        Utf8JsonWriter writer,
+        JsonElement? rawProp,
+        ToolParameterDescriptor paramDesc)
+    {
+        writer.WriteStartObject();
+
+        if (rawProp is { ValueKind: JsonValueKind.Object } obj)
+        {
+            foreach (JsonProperty prop in obj.EnumerateObject())
+            {
+                if (prop.Name is "type" or "anyOf")
+                {
+                    continue;
+                }
+
+                prop.WriteTo(writer);
+            }
+        }
+
+        writer.WritePropertyName("anyOf");
+        writer.WriteStartArray();
+        writer.WriteStartObject();
+        writer.WriteString("type", "string");
+        writer.WriteEndObject();
+        writer.WriteStartObject();
+        writer.WriteString("type", "number");
+        writer.WriteEndObject();
+        writer.WriteStartObject();
+        writer.WriteString("type", "boolean");
         writer.WriteEndObject();
         if (paramDesc.AllowsNull)
         {

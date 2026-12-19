@@ -77,24 +77,9 @@ internal static class McpToolRegistrationExtensions
         var tools = new List<McpServerTool>(actions.Count);
         foreach (ToolActionDescriptor action in actions)
         {
-            Type declaringType = action.DeclaringType;
             string canonicalName = action.AliasOf ?? action.Name;
             ToolAnnotationSpec hints = ToolAnnotationPolicy.ResolveForTool(canonicalName);
-            var options = new McpServerToolCreateOptions
-            {
-                Name = action.Name,
-                Description = action.Description,
-                ReadOnly = hints.ReadOnly,
-                Destructive = hints.Destructive,
-                Idempotent = hints.Idempotent,
-                OpenWorld = hints.OpenWorld,
-                UseStructuredContent = false,
-            };
-
-            McpServerTool inner = McpServerTool.Create(
-                action.Method,
-                req => req.Services!.GetRequiredService(declaringType),
-                options);
+            McpServerTool inner = new CatalogDirectMcpServerTool(action, hints);
             tools.Add(new AdaptingMcpServerTool(inner, outputFormat));
         }
 
