@@ -117,14 +117,17 @@ def _valid_port(value: Any) -> int | None:
     return None
 
 
+def _is_reparse_stat(st: os.stat_result) -> bool:
+    if stat_mod.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
 def _is_reparse_point(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return True
-        st = os.lstat(path)
-        attrs = getattr(st, "st_file_attributes", 0)
-        reparse_flag = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        return bool(attrs & reparse_flag)
+        return _is_reparse_stat(os.lstat(path))
     except OSError:
         return True
 
@@ -156,11 +159,16 @@ def discover_live_instance(
     instance_dir: str | Path | None = None,
     pid_alive_fn: Any = None,
     target_port: int | None = None,
+    dead_pid_cache: dict[Path, tuple[int, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Return the newest valid live Gateway instance descriptor (optionally filtered by port)."""
     directory = Path(instance_dir) if instance_dir is not None else get_instance_directory()
     try:
-        if not directory.exists() or not directory.is_dir() or _is_reparse_point(directory):
+        if not directory.exists() or not directory.is_dir():
+            if dead_pid_cache is not None:
+                dead_pid_cache.clear()
+            return None
+        if _is_reparse_point(directory):
             return None
         entries = list(directory.glob("*.json"))
     except OSError:
@@ -168,16 +176,32 @@ def discover_live_instance(
 
     probe = pid_alive_fn or is_pid_alive
     candidates: list[tuple[datetime, dict[str, Any]]] = []
+    seen_paths: set[Path] = set()
 
     for path in entries:
-        if not (path.stem.isascii() and path.stem.isdigit()) or _is_reparse_point(path):
+        if not (path.stem.isascii() and path.stem.isdigit()):
             continue
-        pid = int(path.stem)
-        if not probe(pid):
-            continue
-
         try:
             stat_res = os.lstat(path)
+        except OSError:
+            continue
+        if _is_reparse_stat(stat_res):
+            continue
+
+        seen_paths.add(path)
+        file_sig = (stat_res.st_mtime_ns, stat_res.st_size)
+        if dead_pid_cache is not None and dead_pid_cache.get(path) == file_sig:
+            continue
+
+        pid = int(path.stem)
+        if not probe(pid):
+            if dead_pid_cache is not None:
+                dead_pid_cache[path] = file_sig
+            continue
+        if dead_pid_cache is not None:
+            dead_pid_cache.pop(path, None)
+
+        try:
             if stat_res.st_size > MAX_DESCRIPTOR_BYTES:
                 continue
             with path.open("r", encoding="utf-8") as fh:
@@ -201,6 +225,11 @@ def discover_live_instance(
         started = _parse_started_utc(data.get("started_utc"), stat_res.st_mtime)
         candidates.append((started, data))
 
+    if dead_pid_cache is not None:
+        stale_keys = [cached_path for cached_path in dead_pid_cache if cached_path not in seen_paths]
+        for cached_path in stale_keys:
+            del dead_pid_cache[cached_path]
+
     if not candidates:
         return None
 
@@ -220,7 +249,7 @@ class AutoCADGatewayClient:
     FAST_READ_TIMEOUT = 10.0
     DEFAULT_WRITE_TIMEOUT = 30.0
     HEAVY_OPERATION_TIMEOUT = 60.0
-    DISCOVERY_CACHE_TTL_SEC = 2.0
+    DISCOVERY_CACHE_TTL_SEC = 30.0
 
     _HEAVY_ENDPOINTS = frozenset(
         {
@@ -254,10 +283,14 @@ class AutoCADGatewayClient:
         self._cached_conn_at: float = 0.0
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: Any = None
+        self._discovery_lock: asyncio.Lock | None = None
+        self._discovery_lock_loop: Any = None
+        self._dead_pid_cache: dict[Path, tuple[int, int]] = {}
 
-        resolved_url, resolved_token = self._resolve_connection(force_refresh=True)
-        self.base_url = resolved_url
-        self.token = resolved_token
+        explicit_url, _ = self._explicit_url_and_port()
+        explicit_token = self._explicit_token()
+        self.base_url = explicit_url if explicit_url is not None else f"http://127.0.0.1:{DEFAULT_PORT}/"
+        self.token = explicit_token if explicit_token is not None else ""
 
     def invalidate_discovery_cache(self) -> None:
         """Clear cached Gateway endpoint and token so the next request re-discovers."""
@@ -349,6 +382,17 @@ class AutoCADGatewayClient:
             return env_tok.strip()
         return None
 
+    def _get_discovery_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if self._discovery_lock is None or self._discovery_lock_loop is not loop:
+            self._discovery_lock = asyncio.Lock()
+            self._discovery_lock_loop = loop
+        return self._discovery_lock
+
     def _resolve_connection(self, force_refresh: bool = False) -> tuple[str, str]:
         now = time.monotonic()
         if (
@@ -362,17 +406,60 @@ class AutoCADGatewayClient:
         token = self._explicit_token()
 
         if url is None or token is None:
-            live = discover_live_instance(self.instance_dir, target_port=target_port)
+            live = discover_live_instance(
+                self.instance_dir,
+                target_port=target_port,
+                dead_pid_cache=self._dead_pid_cache,
+            )
             if url is None:
                 url = f"http://127.0.0.1:{live['port']}/" if live else f"http://127.0.0.1:{DEFAULT_PORT}/"
             if token is None:
                 token = str(live["token"]) if live else ""
 
         self._cached_conn = (url, token)
-        self._cached_conn_at = now
+        self._cached_conn_at = time.monotonic()
         self.base_url = url
         self.token = token
         return url, token
+
+    async def _resolve_connection_async(self, force_refresh: bool = False) -> tuple[str, str]:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._cached_conn is not None
+            and (now - self._cached_conn_at) < self.DISCOVERY_CACHE_TTL_SEC
+        ):
+            return self._cached_conn
+
+        async with self._get_discovery_lock():
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._cached_conn is not None
+                and (now - self._cached_conn_at) < self.DISCOVERY_CACHE_TTL_SEC
+            ):
+                return self._cached_conn
+
+            url, target_port = self._explicit_url_and_port()
+            token = self._explicit_token()
+
+            if url is None or token is None:
+                live = await asyncio.to_thread(
+                    discover_live_instance,
+                    self.instance_dir,
+                    target_port=target_port,
+                    dead_pid_cache=self._dead_pid_cache,
+                )
+                if url is None:
+                    url = f"http://127.0.0.1:{live['port']}/" if live else f"http://127.0.0.1:{DEFAULT_PORT}/"
+                if token is None:
+                    token = str(live["token"]) if live else ""
+
+            self._cached_conn = (url, token)
+            self._cached_conn_at = time.monotonic()
+            self.base_url = url
+            self.token = token
+            return url, token
 
     def _headers(self, token: str | None = None, include_content_type: bool = True) -> dict[str, str]:
         resolved_token = self.token if token is None else token
@@ -397,7 +484,7 @@ class AutoCADGatewayClient:
 
         for attempt in range(max_attempts):
             force_refresh = attempt > 0
-            base_url, token = self._resolve_connection(force_refresh=force_refresh)
+            base_url, token = await self._resolve_connection_async(force_refresh=force_refresh)
             url = base_url + endpoint.lstrip("/")
             headers = self._headers(token, include_content_type=is_post)
             client = await self._get_http_client()

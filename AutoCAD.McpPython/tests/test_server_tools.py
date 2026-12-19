@@ -1,6 +1,10 @@
 """Tool introspection tests and Gateway network configuration validation."""
 
+import asyncio
 import json
+import os
+import threading
+import time
 import httpx
 import pytest
 from autocad_mcp.client import AutoCADGatewayClient, discover_live_instance, is_pid_alive
@@ -170,7 +174,8 @@ def test_gateway_client_default_configuration(tmp_path, monkeypatch):
     assert post_headers["Content-Type"] == "application/json"
 
 
-def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkeypatch):
     monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
     monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
     monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
@@ -195,6 +200,13 @@ def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkeypatch)
     assert found["pid"] == 200
 
     client = AutoCADGatewayClient(instance_dir=tmp_path)
+    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.token == ""
+    assert client._cached_conn is None
+
+    resolved_url, resolved_token = await client._resolve_connection_async()
+    assert resolved_url == "http://127.0.0.1:5120/"
+    assert resolved_token == "tok-200"
     assert client.base_url == "http://127.0.0.1:5120/"
     assert client.token == "tok-200"
 
@@ -202,7 +214,127 @@ def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkeypatch)
     monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "5130")
     port_client = AutoCADGatewayClient(instance_dir=tmp_path)
     assert port_client.base_url == "http://127.0.0.1:5130/"
+    assert port_client.token == ""
+    await port_client._resolve_connection_async()
+    assert port_client.base_url == "http://127.0.0.1:5130/"
     assert port_client.token == "tok-300"
+
+
+def test_gateway_client_lazy_init_avoids_import_time_discovery(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+
+    calls = 0
+
+    def fail_discover(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("discover_live_instance must not run during __init__ or module import")
+
+    monkeypatch.setattr("autocad_mcp.client.discover_live_instance", fail_discover)
+
+    client = AutoCADGatewayClient(instance_dir=tmp_path)
+    assert calls == 0
+    assert client._cached_conn is None
+    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.token == ""
+    assert client.DISCOVERY_CACHE_TTL_SEC == 30.0
+
+
+@pytest.mark.asyncio
+async def test_gateway_client_async_discovery_coalesces_concurrent_requests(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+
+    main_thread_id = threading.get_ident()
+    worker_threads: list[int] = []
+
+    def slow_discover(*args, **kwargs):
+        worker_threads.append(threading.get_ident())
+        time.sleep(0.05)
+        return {"pid": 200, "port": 5120, "token": "tok-coalesced"}
+
+    monkeypatch.setattr("autocad_mcp.client.discover_live_instance", slow_discover)
+
+    client = AutoCADGatewayClient(instance_dir=tmp_path)
+    results = await asyncio.gather(*(client._resolve_connection_async() for _ in range(6)))
+
+    assert results == [("http://127.0.0.1:5120/", "tok-coalesced")] * 6
+    assert len(worker_threads) == 1
+    assert worker_threads[0] != main_thread_id
+
+
+@pytest.mark.asyncio
+async def test_dead_pid_descriptor_cache_skips_prunes_and_invalidates(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+
+    dead_path = tmp_path / "99999.json"
+    pruned_path = tmp_path / "88888.json"
+    live_path = tmp_path / "200.json"
+
+    dead_path.write_text(
+        json.dumps({"pid": 99999, "port": 5111, "token": "dead-tok", "started_utc": "2026-11-21T12:00:00Z"}),
+        encoding="utf-8",
+    )
+    pruned_path.write_text(
+        json.dumps({"pid": 88888, "port": 5112, "token": "stale-tok", "started_utc": "2026-11-21T11:00:00Z"}),
+        encoding="utf-8",
+    )
+    live_path.write_text(
+        json.dumps({"pid": 200, "port": 5120, "token": "tok-200", "started_utc": "2026-11-21T10:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    alive_pids = {200}
+    probed: list[int] = []
+
+    def probe(pid: int) -> bool:
+        probed.append(pid)
+        return pid in alive_pids
+
+    monkeypatch.setattr("autocad_mcp.client.is_pid_alive", probe)
+
+    client = AutoCADGatewayClient(instance_dir=tmp_path)
+    assert await client._resolve_connection_async() == ("http://127.0.0.1:5120/", "tok-200")
+    assert probed.count(99999) == 1
+    assert probed.count(88888) == 1
+    assert dead_path in client._dead_pid_cache
+    assert pruned_path in client._dead_pid_cache
+
+    # Re-resolving after cache invalidation must skip unchanged dead descriptors
+    probed.clear()
+    client.invalidate_discovery_cache()
+    assert await client._resolve_connection_async() == ("http://127.0.0.1:5120/", "tok-200")
+    assert 99999 not in probed
+    assert 88888 not in probed
+    assert probed == [200]
+
+    # Removing a dead descriptor prunes its cache entry
+    pruned_path.unlink()
+    probed.clear()
+    client.invalidate_discovery_cache()
+    await client._resolve_connection_async()
+    assert pruned_path not in client._dead_pid_cache
+    assert 99999 not in probed
+
+    # Rewriting a dead descriptor (PID reuse) invalidates its cache entry and re-probes
+    alive_pids.add(99999)
+    prev_stat = os.lstat(dead_path)
+    dead_path.write_text(
+        json.dumps({"pid": 99999, "port": 5199, "token": "reused-live-tok", "started_utc": "2026-11-22T12:00:00Z"}),
+        encoding="utf-8",
+    )
+    os.utime(dead_path, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns + 1_000_000_000))
+
+    probed.clear()
+    client.invalidate_discovery_cache()
+    assert await client._resolve_connection_async() == ("http://127.0.0.1:5199/", "reused-live-tok")
+    assert 99999 in probed
+    assert dead_path not in client._dead_pid_cache
 
 
 def test_gateway_client_environment_overrides_and_validation(tmp_path, monkeypatch):
