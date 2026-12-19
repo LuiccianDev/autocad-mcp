@@ -173,7 +173,7 @@ public sealed class RequestRouter
         add("POST", GatewayRoutes.LayersDelete, static async (_, ctx) => (200, await LayerService.DeleteAsync(ctx.Body)));
 
         add("GET", GatewayRoutes.Documents, static async (_, _) => (200, await DocumentControlService.ListDocumentsAsync()));
-        add("POST", GatewayRoutes.SessionCancel, static async (_, _) => (200, await DocumentControlService.CancelCommandAsync()));
+        add("POST", GatewayRoutes.SessionCancel, static async (_, ctx) => (200, await DocumentControlService.CancelCommandAsync(ctx.Body)));
         add("POST", GatewayRoutes.SessionAllowEdit, static async (_, ctx) => (200, await DocumentControlService.AllowEditDocumentAsync(ctx.Body)));
         add("POST", GatewayRoutes.SessionRegen, static async (_, ctx) => (200, await DocumentControlService.RegenAllAsync(ctx.Body)));
         add("POST", GatewayRoutes.DocumentsNew, static async (_, ctx) => (200, await DocumentControlService.NewDrawingAsync(ctx.Body)));
