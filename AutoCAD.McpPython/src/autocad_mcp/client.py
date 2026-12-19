@@ -117,6 +117,14 @@ def _valid_port(value: Any) -> int | None:
     return None
 
 
+def _is_valid_token(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) > 0
+        and all(0x21 <= ord(ch) <= 0x7E for ch in value)
+    )
+
+
 def _is_reparse_point(path: Path) -> bool:
     try:
         if path.is_symlink():
@@ -195,7 +203,7 @@ def discover_live_instance(
             continue
         port = _valid_port(data.get("port"))
         token = data.get("token")
-        if port is None or not isinstance(token, str) or not token:
+        if port is None or not _is_valid_token(token):
             continue
 
         started = _parse_started_utc(data.get("started_utc"), stat_res.st_mtime)
@@ -252,6 +260,7 @@ class AutoCADGatewayClient:
         self.instance_dir = instance_dir
         self._cached_conn: tuple[str, str] | None = None
         self._cached_conn_at: float = 0.0
+        self._cached_env_key: tuple[str | None, str | None, str | None] | None = None
         self._http_client: httpx.AsyncClient | None = None
         self._http_client_loop: Any = None
 
@@ -263,6 +272,7 @@ class AutoCADGatewayClient:
         """Clear cached Gateway endpoint and token so the next request re-discovers."""
         self._cached_conn = None
         self._cached_conn_at = 0.0
+        self._cached_env_key = None
 
     async def aclose(self) -> None:
         """Close the persistent underlying HTTP client if open."""
@@ -321,39 +331,108 @@ class AutoCADGatewayClient:
             return min(self.timeout, self.FAST_READ_TIMEOUT)
         return self.timeout
 
+    @staticmethod
+    def _build_env_cache_key() -> tuple[str | None, str | None, str | None]:
+        return (
+            os.getenv("AUTOCAD_GATEWAY_URL"),
+            os.getenv("AUTOCAD_GATEWAY_PORT"),
+            os.getenv("AUTOCAD_GATEWAY_TOKEN"),
+        )
+
     def _explicit_url_and_port(self) -> tuple[str | None, int | None]:
-        if self._arg_base_url:
-            normalized = _normalize_http_url(self._arg_base_url)
-            if normalized is not None:
-                return normalized
-        arg_port = _valid_port(self._arg_port)
-        if arg_port is not None:
+        if self._arg_base_url is not None or self._arg_port is not None:
+            normalized_arg_url: tuple[str, int | None] | None = None
+            if self._arg_base_url is not None:
+                normalized_arg_url = _normalize_http_url(self._arg_base_url)
+                if normalized_arg_url is None:
+                    raise ValueError(
+                        f"Invalid gateway base_url {self._arg_base_url!r}. "
+                        "Expected an absolute loopback http:// or https:// URL."
+                    )
+
+            arg_port: int | None = None
+            if self._arg_port is not None:
+                arg_port = _valid_port(self._arg_port)
+                if arg_port is None:
+                    raise ValueError(
+                        f"Invalid gateway port {self._arg_port!r}. "
+                        "Expected an integer between 1 and 65535."
+                    )
+
+            if normalized_arg_url is not None and arg_port is not None:
+                if normalized_arg_url[1] != arg_port:
+                    raise ValueError(
+                        f"Conflicting gateway configuration: port ({arg_port}) "
+                        f"does not match base_url port ({normalized_arg_url[1]})."
+                    )
+                return normalized_arg_url
+            if normalized_arg_url is not None:
+                return normalized_arg_url
+            assert arg_port is not None
             return f"http://127.0.0.1:{arg_port}/", arg_port
 
-        env_port = _valid_port(os.getenv("AUTOCAD_GATEWAY_PORT"))
+        raw_env_port = os.getenv("AUTOCAD_GATEWAY_PORT")
+        raw_env_url = os.getenv("AUTOCAD_GATEWAY_URL")
+
+        env_port: int | None = None
+        if raw_env_port is not None and raw_env_port.strip():
+            env_port = _valid_port(raw_env_port)
+            if env_port is None:
+                raise ValueError(
+                    f"Invalid AUTOCAD_GATEWAY_PORT value {raw_env_port.strip()!r}. "
+                    "Expected an integer between 1 and 65535."
+                )
+
+        normalized_env_url: tuple[str, int | None] | None = None
+        if raw_env_url is not None and raw_env_url.strip():
+            normalized_env_url = _normalize_http_url(raw_env_url)
+            if normalized_env_url is None:
+                raise ValueError(
+                    f"Invalid AUTOCAD_GATEWAY_URL value {raw_env_url.strip()!r}. "
+                    "Expected an absolute loopback http:// or https:// URL."
+                )
+
+        if env_port is not None and normalized_env_url is not None:
+            if normalized_env_url[1] != env_port:
+                raise ValueError(
+                    f"Conflicting Gateway configuration: AUTOCAD_GATEWAY_PORT ({env_port}) "
+                    f"does not match AUTOCAD_GATEWAY_URL port ({normalized_env_url[1]})."
+                )
+            return normalized_env_url
+
+        if normalized_env_url is not None:
+            return normalized_env_url
+
         if env_port is not None:
             return f"http://127.0.0.1:{env_port}/", env_port
-
-        env_url = os.getenv("AUTOCAD_GATEWAY_URL")
-        normalized_env = _normalize_http_url(env_url)
-        if normalized_env is not None:
-            return normalized_env
 
         return None, None
 
     def _explicit_token(self) -> str | None:
         if self._arg_token is not None:
+            if not _is_valid_token(self._arg_token):
+                raise ValueError(
+                    "Invalid gateway token. Token must contain only printable ASCII characters "
+                    "(0x21-0x7E) without whitespace or control characters."
+                )
             return self._arg_token
         env_tok = os.getenv("AUTOCAD_GATEWAY_TOKEN")
-        if env_tok and env_tok.strip():
-            return env_tok.strip()
+        if env_tok is not None and env_tok.strip():
+            if not _is_valid_token(env_tok):
+                raise ValueError(
+                    "Invalid AUTOCAD_GATEWAY_TOKEN value. Token must contain only printable ASCII "
+                    "characters (0x21-0x7E) without whitespace or control characters."
+                )
+            return env_tok
         return None
 
     def _resolve_connection(self, force_refresh: bool = False) -> tuple[str, str]:
         now = time.monotonic()
+        env_key = self._build_env_cache_key()
         if (
             not force_refresh
             and self._cached_conn is not None
+            and self._cached_env_key == env_key
             and (now - self._cached_conn_at) < self.DISCOVERY_CACHE_TTL_SEC
         ):
             return self._cached_conn
@@ -370,6 +449,7 @@ class AutoCADGatewayClient:
 
         self._cached_conn = (url, token)
         self._cached_conn_at = now
+        self._cached_env_key = env_key
         self.base_url = url
         self.token = token
         return url, token
@@ -380,6 +460,11 @@ class AutoCADGatewayClient:
         if include_content_type:
             headers["Content-Type"] = "application/json"
         if resolved_token:
+            if not _is_valid_token(resolved_token):
+                raise ValueError(
+                    "Invalid gateway token. Token must contain only printable ASCII characters "
+                    "(0x21-0x7E) without whitespace or control characters."
+                )
             headers[TOKEN_HEADER] = resolved_token
         return headers
 
@@ -397,9 +482,14 @@ class AutoCADGatewayClient:
 
         for attempt in range(max_attempts):
             force_refresh = attempt > 0
-            base_url, token = self._resolve_connection(force_refresh=force_refresh)
+            try:
+                base_url, token = self._resolve_connection(force_refresh=force_refresh)
+                headers = self._headers(token, include_content_type=is_post)
+            except ValueError as ex:
+                self.invalidate_discovery_cache()
+                return False, None, self._error_envelope("config_error", str(ex)), "config_error"
+
             url = base_url + endpoint.lstrip("/")
-            headers = self._headers(token, include_content_type=is_post)
             client = await self._get_http_client()
 
             try:
@@ -471,6 +561,8 @@ class AutoCADGatewayClient:
         """Query a Gateway GET endpoint (for example, 'context/layers' or '_ping')."""
         ok, status_code, text, base_url = await self._request("GET", endpoint)
         if not ok:
+            if base_url == "config_error":
+                return text
             if text == "connect_error":
                 return self._error_envelope(
                     "gateway_unreachable",
@@ -485,6 +577,8 @@ class AutoCADGatewayClient:
         """Send a command or AutoLISP macro to AutoCAD via POST /execute."""
         ok, status_code, text, base_url = await self._request("POST", "execute", {"command": command})
         if not ok:
+            if base_url == "config_error":
+                return text
             if text == "connect_error":
                 return self._error_envelope(
                     "gateway_unreachable",
@@ -523,6 +617,8 @@ class AutoCADGatewayClient:
         """Send a JSON POST request to a Gateway endpoint."""
         ok, status_code, text, base_url = await self._request("POST", endpoint, data, timeout=timeout)
         if not ok:
+            if base_url == "config_error":
+                return text
             if text == "connect_error":
                 return self._error_envelope(
                     "gateway_unreachable",

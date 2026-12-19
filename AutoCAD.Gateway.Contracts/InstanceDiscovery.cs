@@ -217,7 +217,7 @@ public static class InstanceDiscovery
 
                 string raw = File.ReadAllText(file, Encoding.UTF8);
                 var desc = JsonSerializer.Deserialize<InstanceDescriptor>(raw);
-                if (desc == null || desc.Pid != pid || desc.Port is <= 0 or > 65535 || string.IsNullOrEmpty(desc.Token))
+                if (desc == null || desc.Pid != pid || desc.Port is <= 0 or > 65535 || !GatewayProtocol.IsValidToken(desc.Token))
                 {
                     continue;
                 }

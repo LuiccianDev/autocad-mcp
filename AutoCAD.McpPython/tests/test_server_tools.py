@@ -206,6 +206,7 @@ def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkeypatch)
 
 
 def test_gateway_client_environment_overrides_and_validation(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
     monkeypatch.setenv("AUTOCAD_GATEWAY_URL", "http://localhost:5060")
     monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "my-custom-token")
     client = AutoCADGatewayClient(instance_dir=tmp_path)
@@ -213,19 +214,40 @@ def test_gateway_client_environment_overrides_and_validation(tmp_path, monkeypat
     assert client.token == "my-custom-token"
     assert client._headers()["X-Gateway-Token"] == "my-custom-token"
 
+    # Matching port and URL are accepted without conflict
+    monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "5060")
+    matching_client = AutoCADGatewayClient(instance_dir=tmp_path)
+    assert matching_client.base_url == "http://localhost:5060/"
+
+    # Conflicting port and URL fail closed
+    monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "5061")
+    with pytest.raises(ValueError, match="Conflicting Gateway configuration"):
+        AutoCADGatewayClient(instance_dir=tmp_path)
+
     monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
     monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "5070")
     client_port = AutoCADGatewayClient(instance_dir=tmp_path)
     assert client_port.base_url == "http://127.0.0.1:5070/"
 
-    # Invalid port and non-HTTP URL fall back safely
+    # Invalid port and non-HTTP URL fail closed
     monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "not-a-port")
-    monkeypatch.setenv("AUTOCAD_GATEWAY_URL", "file:///C:/secret")
-    fallback = AutoCADGatewayClient(instance_dir=tmp_path)
-    assert fallback.base_url == "http://127.0.0.1:5055/"
+    with pytest.raises(ValueError, match="AUTOCAD_GATEWAY_PORT"):
+        AutoCADGatewayClient(instance_dir=tmp_path)
 
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+    monkeypatch.setenv("AUTOCAD_GATEWAY_URL", "file:///C:/secret")
+    with pytest.raises(ValueError, match="AUTOCAD_GATEWAY_URL"):
+        AutoCADGatewayClient(instance_dir=tmp_path)
+
+    # Explicit constructor port/base_url validation and conflict checks
     assert AutoCADGatewayClient(port=5080, instance_dir=tmp_path).base_url == "http://127.0.0.1:5080/"
     assert AutoCADGatewayClient(port="5090", instance_dir=tmp_path).base_url == "http://127.0.0.1:5090/"
+    assert AutoCADGatewayClient(port=5080, base_url="http://127.0.0.1:5080", instance_dir=tmp_path).base_url == "http://127.0.0.1:5080/"
+    with pytest.raises(ValueError, match="Conflicting gateway configuration"):
+        AutoCADGatewayClient(port=5080, base_url="http://127.0.0.1:5081", instance_dir=tmp_path)
+    with pytest.raises(ValueError, match="Invalid gateway port"):
+        AutoCADGatewayClient(port="not-a-port", instance_dir=tmp_path)
+
     assert is_pid_alive(True) is False
     assert is_pid_alive(-1) is False
 
@@ -575,10 +597,12 @@ async def test_phase6_security_regressions(tmp_path, monkeypatch):
     monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
     monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
     monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
-    client = AutoCADGatewayClient(base_url="http://evil.example:5055", instance_dir=tmp_path)
-    assert client.base_url == "http://127.0.0.1:5055/"
-    assert AutoCADGatewayClient(base_url="http://127.0.0.1:99999", instance_dir=tmp_path).base_url == "http://127.0.0.1:5055/"
-    assert AutoCADGatewayClient(base_url="http://127.0.0.1:0", instance_dir=tmp_path).base_url == "http://127.0.0.1:5055/"
+    with pytest.raises(ValueError, match="base_url"):
+        AutoCADGatewayClient(base_url="http://evil.example:5055", instance_dir=tmp_path)
+    with pytest.raises(ValueError, match="base_url"):
+        AutoCADGatewayClient(base_url="http://127.0.0.1:99999", instance_dir=tmp_path)
+    with pytest.raises(ValueError, match="base_url"):
+        AutoCADGatewayClient(base_url="http://127.0.0.1:0", instance_dir=tmp_path)
 
     bad_nul = json.loads(await execute_command("LINE\x00"))
     assert bad_nul["status"] == "error"
@@ -777,3 +801,90 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
     # Omitting space when layout_name is supplied infers paper space automatically.
     await insert_raster_image(r"C:\assets\logo.png", 10, 20, layout_name="SHEET 01")
     assert posts[-1][1]["space"] == "paper"
+
+
+@pytest.mark.asyncio
+async def test_gateway_client_fail_closed_tokens_descriptors_and_runtime_config_error(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+
+    # Malformed descriptor tokens (CR/LF, whitespace, control chars, non-ASCII) are skipped
+    (tmp_path / "101.json").write_text(
+        json.dumps({"pid": 101, "port": 5101, "token": "bad\r\nX-Evil: 1", "started_utc": "2026-11-22T12:00:00Z"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "102.json").write_text(
+        json.dumps({"pid": 102, "port": 5102, "token": "bad token", "started_utc": "2026-11-22T11:59:00Z"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "103.json").write_text(
+        json.dumps({"pid": 103, "port": 5103, "token": "tök-non-ascii", "started_utc": "2026-11-22T11:58:00Z"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "104.json").write_text(
+        json.dumps({"pid": 104, "port": 5104, "token": "valid-token-104", "started_utc": "2026-11-22T11:00:00Z"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("autocad_mcp.client.is_pid_alive", lambda pid: pid in (101, 102, 103, 104))
+
+    found = discover_live_instance(tmp_path)
+    assert found is not None
+    assert found["pid"] == 104
+    assert found["token"] == "valid-token-104"
+
+    # Explicit valid port without a matching descriptor does not adopt another live instance's token
+    monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "5199")
+    unmatched_port_client = AutoCADGatewayClient(instance_dir=tmp_path)
+    assert unmatched_port_client.base_url == "http://127.0.0.1:5199/"
+    assert unmatched_port_client.token == ""
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+
+    # Blank env vars preserve zero-config auto-discovery
+    monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "   ")
+    monkeypatch.setenv("AUTOCAD_GATEWAY_URL", "")
+    monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "  ")
+    blank_client = AutoCADGatewayClient(instance_dir=tmp_path)
+    assert blank_client.base_url == "http://127.0.0.1:5104/"
+    assert blank_client.token == "valid-token-104"
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+
+    # Invalid tokens via constructor or environment fail closed
+    for bad_token in ("", "   ", "tok\r\nX-Injected: 1", "tok with space", "tok\x00nul", "tök"):
+        with pytest.raises(ValueError, match="token"):
+            AutoCADGatewayClient(port=5055, token=bad_token, instance_dir=tmp_path)
+
+    for bad_env_token in ("tok\r\nX-Injected: 1", "tok with space", "tok\x07bel", "tök", " leading"):
+        monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", bad_env_token)
+        with pytest.raises(ValueError, match="AUTOCAD_GATEWAY_TOKEN"):
+            AutoCADGatewayClient(instance_dir=tmp_path)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+
+    # Runtime configuration errors return config_error envelope without retrying or sending HTTP traffic
+    client = AutoCADGatewayClient(instance_dir=tmp_path)
+    calls = 0
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("HTTP transport must not be called on config_error")
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", fail_if_called)
+
+    monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "not-a-port")
+    ping_res = json.loads(await client.ping())
+    assert ping_res["status"] == "error"
+    assert ping_res["ok"] is False
+    assert ping_res["error"]["code"] == "config_error"
+
+    post_res = json.loads(await client.post_json("entities/create", {"type": "line"}))
+    assert post_res["ok"] is False
+    assert post_res["error"]["code"] == "config_error"
+
+    exec_res = json.loads(await client.execute_command("_.ZOOM\nE\n"))
+    assert exec_res["ok"] is False
+    assert exec_res["error"]["code"] == "config_error"
+    assert calls == 0
+

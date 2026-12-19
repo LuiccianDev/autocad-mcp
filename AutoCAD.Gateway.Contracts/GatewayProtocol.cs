@@ -115,6 +115,28 @@ public static class GatewayProtocol
     }
 
     /// <summary>
+    /// Returns true when <paramref name="token"/> is non-empty and consists only of
+    /// visible printable ASCII characters (0x21–0x7E) without whitespace or control characters.
+    /// </summary>
+    public static bool IsValidToken(string? token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return false;
+        }
+
+        foreach (char c in token)
+        {
+            if (c is < '\x21' or > '\x7E')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Validates that <paramref name="rawUrl"/> is an absolute loopback http or https URI.
     /// </summary>
     public static bool TryNormalizeHttpUrl(string? rawUrl, out Uri? uri)
@@ -136,7 +158,7 @@ public static class GatewayProtocol
             return false;
         }
 
-        if (!parsed.IsLoopback)
+        if (!parsed.IsLoopback || parsed.Port is <= 0 or > 65535)
         {
             return false;
         }
