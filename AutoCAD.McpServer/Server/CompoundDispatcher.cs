@@ -390,17 +390,25 @@ internal sealed class CompoundDispatcher
                 return true;
             }
 
-            if (paramDesc.AcceptScalarAsString &&
-                val.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
+            if (paramDesc.AcceptScalarAsString)
             {
-                if (val.ValueKind == JsonValueKind.Number && (!val.TryGetDouble(out double numVal) || !double.IsFinite(numVal)))
+                if (val.ValueKind == JsonValueKind.Number)
                 {
-                    error = $"Parameter '{paramDesc.CanonicalName}' expects a finite number.";
-                    return false;
+                    if (!val.TryGetDouble(out double numVal) || !double.IsFinite(numVal))
+                    {
+                        error = $"Parameter '{paramDesc.CanonicalName}' expects a finite number.";
+                        return false;
+                    }
+
+                    value = val.GetRawText();
+                    return true;
                 }
 
-                value = val.GetRawText();
-                return true;
+                if (paramDesc.AcceptBooleanAsString && val.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    value = val.GetRawText();
+                    return true;
+                }
             }
 
             if (paramDesc.StructuredJson == StructuredJsonKind.Array && val.ValueKind == JsonValueKind.Array)
@@ -415,10 +423,12 @@ internal sealed class CompoundDispatcher
                 return true;
             }
 
-            error = paramDesc.StructuredJson switch
+            error = (paramDesc.StructuredJson, paramDesc.AcceptScalarAsString, paramDesc.AcceptBooleanAsString) switch
             {
-                StructuredJsonKind.Array => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON array, got {val.ValueKind}.",
-                StructuredJsonKind.Object => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON object, got {val.ValueKind}.",
+                (StructuredJsonKind.Array, _, _) => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON array, got {val.ValueKind}.",
+                (StructuredJsonKind.Object, _, _) => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON object, got {val.ValueKind}.",
+                (_, true, true) => $"Parameter '{paramDesc.CanonicalName}' expects a string, number, or boolean, got {val.ValueKind}.",
+                (_, true, false) => $"Parameter '{paramDesc.CanonicalName}' expects a string or number, got {val.ValueKind}.",
                 _ => $"Parameter '{paramDesc.CanonicalName}' expects a string, got {val.ValueKind}.",
             };
             return false;

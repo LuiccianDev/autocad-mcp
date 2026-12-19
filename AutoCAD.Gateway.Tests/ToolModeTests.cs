@@ -547,6 +547,24 @@ internal static class ToolModeTests
         var setAttrTypes = setAttrAnyOf.EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
         AssertTrue(setAttrTypes.SetEquals(["object", "string"]), "set_block_attributes.attributes_json advertises object | string");
 
+        AssertTrue(catalog.TryGetAction("create_layer", out ToolActionDescriptor? createLayer), "create_layer found");
+        JsonElement createLayerLwProp = createLayer!.CompoundInputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(!createLayerLwProp.TryGetProperty("type", out _), "create_layer.lineweight replaces type with anyOf");
+        var createLayerLwTypes = createLayerLwProp.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+        AssertTrue(createLayerLwTypes.SetEquals(["string", "number", "null"]), "create_layer.lineweight advertises string | number | null");
+
+        AssertTrue(catalog.TryGetAction("set_layer_state", out ToolActionDescriptor? setLayerState), "set_layer_state found");
+        JsonElement setLayerLwProp = setLayerState!.CompoundInputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(!setLayerLwProp.TryGetProperty("type", out _), "set_layer_state.lineweight replaces type with anyOf");
+        var setLayerLwTypes = setLayerLwProp.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+        AssertTrue(setLayerLwTypes.SetEquals(["string", "number", "null"]), "set_layer_state.lineweight advertises string | number | null");
+
+        AssertTrue(catalog.TryGetAction("set_system_variable", out ToolActionDescriptor? setSysVar), "set_system_variable found");
+        JsonElement setSysVarValProp = setSysVar!.CompoundInputSchema.GetProperty("properties").GetProperty("value");
+        AssertTrue(!setSysVarValProp.TryGetProperty("type", out _), "set_system_variable.value replaces type with anyOf");
+        var setSysVarValTypes = setSysVarValProp.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+        AssertTrue(setSysVarValTypes.SetEquals(["string", "number", "boolean"]), "set_system_variable.value advertises string | number | boolean");
+
         var mockGateway = new RecordingGatewayClient();
         var dispatcher = new CompoundDispatcher(
             catalog,
@@ -567,6 +585,71 @@ internal static class ToolModeTests
         using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("drafting", "set_block_attributes", ParseJson("{\"handle\":\"1A\",\"attributes_json\":[\"A\"]}"))))
         {
             AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "set_block_attributes rejects JSON array");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"DIMSCALE\",\"value\":\"0.5\"}"))))
+        {
+            AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "Compound set_system_variable accepts string value");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"value\":\"0.5\"", StringComparison.Ordinal), "Compound set_system_variable forwards string value");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"DIMSCALE\",\"value\":1.5}"))))
+        {
+            AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "Compound set_system_variable accepts numeric value");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"value\":\"1.5\"", StringComparison.Ordinal), "Compound set_system_variable forwards numeric value");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"ORTHOMODE\",\"value\":true}"))))
+        {
+            AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "Compound set_system_variable accepts boolean value");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"value\":\"true\"", StringComparison.Ordinal), "Compound set_system_variable forwards boolean value");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"DIMSCALE\",\"value\":[1]}"))))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "Compound set_system_variable rejects array value");
+            AssertTrue((doc.RootElement.GetProperty("message").GetString() ?? "").Contains("string, number, or boolean", StringComparison.Ordinal), "set_system_variable error mentions string, number, or boolean");
+            AssertEqual(0, mockGateway.Calls.Count, "Rejected set_system_variable makes zero gateway calls");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "create_layer", ParseJson("{\"name\":\"WALLS\",\"lineweight\":0.35}"))))
+        {
+            AssertEqual("POST:layers/create", mockGateway.Calls[^1].Route, "Compound create_layer accepts numeric lineweight");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"lineweight\":\"0.35\"", StringComparison.Ordinal), "Compound create_layer serializes numeric lineweight");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "create_layer", ParseJson("{\"name\":\"WALLS\",\"lineweight\":null}"))))
+        {
+            AssertEqual("POST:layers/create", mockGateway.Calls[^1].Route, "Compound create_layer accepts null lineweight");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "set_layer_state", ParseJson("{\"name\":\"WALLS\",\"lineweight\":0.5}"))))
+        {
+            AssertEqual("POST:layers/state", mockGateway.Calls[^1].Route, "Compound set_layer_state accepts numeric lineweight");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"lineweight\":\"0.50\"", StringComparison.Ordinal), "Compound set_layer_state serializes numeric lineweight");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "set_layer_state", ParseJson("{\"name\":\"WALLS\",\"action\":\"on\",\"lineweight\":null}"))))
+        {
+            AssertEqual("POST:layers/state", mockGateway.Calls[^1].Route, "Compound set_layer_state accepts null lineweight");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "create_layer", ParseJson("{\"name\":\"WALLS\",\"lineweight\":true}"))))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "Compound create_layer rejects boolean lineweight");
+            AssertTrue((doc.RootElement.GetProperty("message").GetString() ?? "").Contains("string or number", StringComparison.Ordinal), "create_layer boolean lineweight error mentions string or number");
+            AssertEqual(0, mockGateway.Calls.Count, "Rejected create_layer boolean lineweight makes zero gateway calls");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "set_layer_state", ParseJson("{\"name\":\"WALLS\",\"lineweight\":false}"))))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "Compound set_layer_state rejects boolean lineweight");
+            AssertTrue((doc.RootElement.GetProperty("message").GetString() ?? "").Contains("string or number", StringComparison.Ordinal), "set_layer_state boolean lineweight error mentions string or number");
+            AssertEqual(0, mockGateway.Calls.Count, "Rejected set_layer_state boolean lineweight makes zero gateway calls");
         }
 
         AssertThrows<InvalidOperationException>(

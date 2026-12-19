@@ -151,7 +151,7 @@ public sealed class DocumentTools
     [Description("Set a non-security AutoCAD system variable on the active drawing (blocks TRUSTEDPATHS, SECURELOAD, SAFEMODE, etc.).")]
     public Task<string> SetSystemVariable(
         string name,
-        [CompoundParam(AcceptScalarAsString = true)] string value,
+        [CompoundParam(AcceptScalarAsString = true, AcceptBooleanAsString = true)] string value,
         string? document = null)
     {
         if (string.IsNullOrWhiteSpace(name))
