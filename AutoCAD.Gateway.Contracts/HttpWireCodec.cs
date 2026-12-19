@@ -16,7 +16,8 @@ public readonly record struct HttpHeadReadResult(
     bool Closed,
     bool HeaderTooLarge,
     string HeaderText,
-    byte[] LeftoverBytes);
+    byte[] LeftoverBytes,
+    bool InvalidHead = false);
 
 /// <summary>
 /// Result of reading and decoding an HTTP request body.
@@ -72,6 +73,11 @@ public static class HttpWireCodec
                     }
 
                     int headEnd = termCheck + HeaderTerminator.Length;
+                    if (!Ascii.IsValid(snapshot.AsSpan(0, headEnd)))
+                    {
+                        return new HttpHeadReadResult(Closed: false, HeaderTooLarge: false, string.Empty, [], InvalidHead: true);
+                    }
+
                     string text = Encoding.ASCII.GetString(snapshot, 0, headEnd);
                     int snapshotTailLen = snapshot.Length - headEnd;
                     int unreadChunkTailLen = read - allowed;
@@ -95,6 +101,11 @@ public static class HttpWireCodec
                 if (rel >= 0)
                 {
                     int headEnd = searchStart + rel + HeaderTerminator.Length;
+                    if (!Ascii.IsValid(buf.AsSpan(0, headEnd)))
+                    {
+                        return new HttpHeadReadResult(Closed: false, HeaderTooLarge: false, string.Empty, [], InvalidHead: true);
+                    }
+
                     string headerText = Encoding.ASCII.GetString(buf, 0, headEnd);
                     int leftoverLen = totalLen - headEnd;
                     byte[] leftover = leftoverLen > 0 ? buf.AsSpan(headEnd, leftoverLen).ToArray() : [];

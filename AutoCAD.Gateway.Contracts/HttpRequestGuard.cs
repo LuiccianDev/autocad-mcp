@@ -96,7 +96,7 @@ public static class HttpRequestGuard
         for (int i = 1; i < lines.Length; i++)
         {
             string line = lines[i];
-            if (string.IsNullOrEmpty(line) || HasControlOrLineBreak(line))
+            if (string.IsNullOrEmpty(line) || HasControlOrLineBreak(line, allowHorizontalTab: true))
             {
                 return false;
             }
@@ -136,7 +136,7 @@ public static class HttpRequestGuard
         path = string.Empty;
         query = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        if (string.IsNullOrEmpty(rawTarget))
+        if (string.IsNullOrEmpty(rawTarget) || HasControlOrLineBreak(rawTarget))
         {
             return false;
         }
@@ -159,6 +159,12 @@ public static class HttpRequestGuard
             return false;
         }
 
+        if (HasControlOrLineBreak(path))
+        {
+            path = string.Empty;
+            return false;
+        }
+
         if (rawQuery.Length > 0)
         {
             string[] pairs = rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries);
@@ -176,6 +182,13 @@ public static class HttpRequestGuard
                 {
                     string key = Uri.UnescapeDataString(rawKey.Replace('+', ' '));
                     string val = Uri.UnescapeDataString(rawVal.Replace('+', ' '));
+                    if (HasControlOrLineBreak(key) || HasControlOrLineBreak(val))
+                    {
+                        path = string.Empty;
+                        query.Clear();
+                        return false;
+                    }
+
                     if (key.Length > 0)
                     {
                         query[key] = val;
@@ -313,13 +326,13 @@ public static class HttpRequestGuard
     }
 
     /// <summary>
-    /// Constant-time UTF-8 string comparison for secret tokens.
+    /// Constant-time UTF-8 string comparison for secret tokens without leaking token length.
     /// </summary>
     public static bool FixedTimeEquals(string a, string b)
     {
-        byte[] x = Encoding.UTF8.GetBytes(a);
-        byte[] y = Encoding.UTF8.GetBytes(b);
-        return CryptographicOperations.FixedTimeEquals(x, y);
+        byte[] hashA = SHA256.HashData(Encoding.UTF8.GetBytes(a));
+        byte[] hashB = SHA256.HashData(Encoding.UTF8.GetBytes(b));
+        return CryptographicOperations.FixedTimeEquals(hashA, hashB);
     }
 
     private static bool IsJsonMediaType(string contentType)
@@ -375,11 +388,16 @@ public static class HttpRequestGuard
         return true;
     }
 
-    private static bool HasControlOrLineBreak(string s)
+    private static bool HasControlOrLineBreak(string s, bool allowHorizontalTab = false)
     {
         foreach (char c in s)
         {
-            if (c == '\r' || c == '\n' || c == '\0')
+            if (c == '\t' && allowHorizontalTab)
+            {
+                continue;
+            }
+
+            if (c <= 0x1F || c == 0x7F)
             {
                 return true;
             }

@@ -4,6 +4,8 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
 using static AutoCAD.Gateway.Tests.TestAssert;
@@ -30,7 +32,9 @@ internal static class Program
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
+        Run("HTTP header/target hardening, constant-time token comparison, and strict loopback URL normalization", TestHttpHeaderAndTargetHardening);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
+        await RunAsync("Gateway wire hardening: non-ASCII head 400 rejection and 503 concurrency saturation", TestWireHeadAsciiAndConcurrencyCapAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
 
@@ -631,6 +635,258 @@ internal static class Program
             {
                 Directory.Delete(dir, recursive: true);
             }
+        }
+    }
+
+    private static void TestHttpHeaderAndTargetHardening()
+    {
+        // 1. Header value allows HTAB (0x09), rejects other C0 control bytes and DEL (0x7F)
+        string htabHeaderVal = "GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nX-Custom: left\tright\r\n\r\n";
+        AssertTrue(HttpRequestGuard.TryParseHead(htabHeaderVal, out _, out _, out var htabHeaders), "HTAB in header value allowed");
+        AssertEqual("left\tright", htabHeaders["X-Custom"], "HTAB preserved inside header value");
+
+        string htabInRequestLine = "GET /\t_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\n\r\n";
+        AssertTrue(!HttpRequestGuard.TryParseHead(htabInRequestLine, out _, out _, out _), "HTAB in request line rejected");
+
+        string htabInHeaderName = "GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nX-\tBad: 1\r\n\r\n";
+        AssertTrue(!HttpRequestGuard.TryParseHead(htabInHeaderName, out _, out _, out _), "HTAB in header name rejected");
+
+        foreach (char badCtrl in new[] { '\x00', '\x01', '\x07', '\x08', '\x0B', '\x0C', '\x1B', '\x1F', '\x7F' })
+        {
+            string badHeaderHead = $"GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nX-Test: a{badCtrl}b\r\n\r\n";
+            AssertTrue(!HttpRequestGuard.TryParseHead(badHeaderHead, out _, out _, out _), $"Control byte 0x{(int)badCtrl:X2} in header value rejected");
+
+            string badReqLine = $"GET /_ping{badCtrl} HTTP/1.1\r\nHost: 127.0.0.1:5055\r\n\r\n";
+            AssertTrue(!HttpRequestGuard.TryParseHead(badReqLine, out _, out _, out _), $"Control byte 0x{(int)badCtrl:X2} in request line rejected");
+        }
+
+        // 2. TrySplitTarget rejects percent-encoded control bytes (%00, %0d, %0a, %09, %7f) in path and query
+        foreach (string badTarget in new[]
+        {
+            "/_ping%00",
+            "/_ping%0d%0aInjected",
+            "/_ping%0a",
+            "/_ping%09",
+            "/_ping%1f",
+            "/_ping%7f",
+            "/search?q=ok%00bad",
+            "/search?q=line1%0d%0aline2",
+            "/search?q=tab%09val",
+            "/search?k%0a=v",
+            "/search?q=del%7f",
+            "/search?q=raw\x01ctrl",
+        })
+        {
+            AssertTrue(!HttpRequestGuard.TrySplitTarget(badTarget, out _, out _), $"Control target '{badTarget}' rejected");
+        }
+
+        // 3. FixedTimeEquals handles equal, unequal same-length, and unequal different-length tokens
+        AssertTrue(HttpRequestGuard.FixedTimeEquals("abc123", "abc123"), "Equal tokens match");
+        AssertTrue(HttpRequestGuard.FixedTimeEquals(string.Empty, string.Empty), "Empty tokens match");
+        AssertTrue(!HttpRequestGuard.FixedTimeEquals("abc123", "abc124"), "Same-length different tokens rejected");
+        AssertTrue(!HttpRequestGuard.FixedTimeEquals("short", "much-longer-secret-token-value-123456"), "Different-length tokens rejected");
+        AssertTrue(!HttpRequestGuard.FixedTimeEquals("prefix", "prefix-extra"), "Prefix token rejected");
+        AssertTrue(!HttpRequestGuard.FixedTimeEquals(string.Empty, "non-empty"), "Empty vs non-empty token rejected");
+
+        // 4. Strict loopback URL normalization in GatewayProtocol.TryNormalizeHttpUrl
+        AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055", out Uri? ipv4Http), "127.0.0.1 HTTP accepted");
+        AssertEqual("http://127.0.0.1:5055/", ipv4Http!.AbsoluteUri, "127.0.0.1 HTTP normalized");
+
+        AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("https://127.0.0.1:5055/", out Uri? ipv4Https), "127.0.0.1 HTTPS accepted");
+        AssertEqual("https://127.0.0.1:5055/", ipv4Https!.AbsoluteUri, "127.0.0.1 HTTPS normalized");
+
+        AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("https://LOCALHOST:5077", out Uri? localHttps), "localhost HTTPS accepted");
+        AssertEqual("https://localhost:5077/", localHttps!.AbsoluteUri, "localhost HTTPS normalized");
+
+        foreach (string rejectedUrl in new[]
+        {
+            "http://[::1]:5055/",
+            "https://[::1]:5055",
+            "http://127.0.0.2:5055/",
+            "http://user:pass@127.0.0.1:5055/",
+            "http://user@localhost:5055/",
+            "http://@127.0.0.1:5055/",
+            "http://127.0.0.1:5055/?foo=bar",
+            "http://localhost:5055/?",
+            "http://127.0.0.1:5055/#fragment",
+            "http://localhost:5055/#",
+        })
+        {
+            AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl(rejectedUrl, out _), $"URL '{rejectedUrl}' rejected");
+        }
+
+        AssertEqual(32, GatewayProtocol.MaxConcurrentConnections, "Default gateway concurrency cap is 32");
+        AssertEqual(503, GatewayProtocol.MapErrorCodeToHttpStatus("service_unavailable"), "service_unavailable maps to 503");
+    }
+
+    private static async Task TestWireHeadAsciiAndConcurrencyCapAsync()
+    {
+        // 1. Non-ASCII head byte (>= 0x80) rejected before ASCII decoding (normal path)
+        byte[] nonAsciiHead = Encoding.ASCII.GetBytes("GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nX-Bad: ")
+            .ConcatBytes([0x80, 0xFF])
+            .ConcatBytes(Encoding.ASCII.GetBytes("\r\n\r\n"));
+        using (var ms = new MemoryStream(nonAsciiHead))
+        {
+            var head = await HttpWireCodec.ReadHeadAsync(ms, 4096);
+            AssertTrue(!head.Closed && !head.HeaderTooLarge && head.InvalidHead, "Non-ASCII head flagged as InvalidHead");
+        }
+
+        // 2. Non-ASCII head byte rejected in boundary-overflow path as well
+        byte[] nonAsciiBoundary = Encoding.ASCII.GetBytes("GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nX-B: ")
+            .ConcatBytes([0xC3, 0xA9])
+            .ConcatBytes(Encoding.ASCII.GetBytes("\r\n\r\nTRAILING_BODY_BYTES"));
+        using (var ms = new MemoryStream(nonAsciiBoundary))
+        {
+            var head = await HttpWireCodec.ReadHeadAsync(ms, maxHeaderBytes: 56);
+            AssertTrue(!head.HeaderTooLarge && head.InvalidHead, "Non-ASCII head at maxHeaderBytes boundary flagged as InvalidHead");
+        }
+
+        // 3. Valid ASCII head followed by UTF-8 non-ASCII JSON body succeeds cleanly
+        byte[] utf8Body = Encoding.UTF8.GetBytes("{\"label\":\"café\"}");
+        byte[] validAsciiHeadUtf8Body = Encoding.ASCII.GetBytes(
+            $"POST /execute HTTP/1.1\r\nHost: 127.0.0.1:5055\r\nContent-Length: {utf8Body.Length}\r\n\r\n")
+            .ConcatBytes(utf8Body);
+        using (var ms = new MemoryStream(validAsciiHeadUtf8Body))
+        {
+            var head = await HttpWireCodec.ReadHeadAsync(ms, 4096);
+            AssertTrue(!head.Closed && !head.HeaderTooLarge && !head.InvalidHead, "ASCII head with UTF-8 body admitted");
+            var body = await HttpWireCodec.ReadBodyAsync(ms, utf8Body.Length, head.LeftoverBytes);
+            AssertTrue(body.IsComplete && !body.InvalidUtf8, "UTF-8 body decoded cleanly");
+            AssertEqual("{\"label\":\"café\"}", body.Body, "UTF-8 body round-tripped");
+        }
+
+        // 4. Loopback concurrency cap returns immediate 503 when saturated and recovers after slot release
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var gate = new SemaphoreSlim(2, 2);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var releaseHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int activeHandlers = 0;
+        var twoActive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Task acceptLoop = Task.Run(async () =>
+            {
+                while (!cts.Token.IsCancellationRequested)
+                {
+                    TcpClient accepted;
+                    try
+                    {
+                        accepted = await listener.AcceptTcpClientAsync(cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+
+                    if (!gate.Wait(0))
+                    {
+                        _ = Task.Run(async () =>
+                        {
+                            using (accepted)
+                            {
+                                await using NetworkStream s = accepted.GetStream();
+                                byte[] refusal = JsonSerializer.SerializeToUtf8Bytes(
+                                    ToolEnvelope.Failure("service_unavailable", "Gateway connection limit reached."),
+                                    GatewayProtocol.WireJsonOptions);
+                                await HttpWireCodec.WriteResponseAsync(s, 503, refusal, cts.Token);
+                                await HttpWireCodec.FinishRefusalAsync(accepted.Client, s, 65536, TimeSpan.FromSeconds(1), cts.Token);
+                            }
+                        });
+                        continue;
+                    }
+
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (accepted)
+                            {
+                                await using NetworkStream s = accepted.GetStream();
+                                var h = await HttpWireCodec.ReadHeadAsync(s, 4096, cts.Token);
+                                if (h.InvalidHead)
+                                {
+                                    byte[] bad = JsonSerializer.SerializeToUtf8Bytes(
+                                        ToolEnvelope.Failure("bad_request", "HTTP request head contains invalid non-ASCII bytes."),
+                                        GatewayProtocol.WireJsonOptions);
+                                    await HttpWireCodec.WriteResponseAsync(s, 400, bad, cts.Token);
+                                    await HttpWireCodec.FinishRefusalAsync(accepted.Client, s, 65536, TimeSpan.FromSeconds(1), cts.Token);
+                                    return;
+                                }
+
+                                if (h.HeaderText.Contains("/hold", StringComparison.Ordinal))
+                                {
+                                    if (Interlocked.Increment(ref activeHandlers) == 2)
+                                    {
+                                        twoActive.TrySetResult();
+                                    }
+
+                                    await releaseHeld.Task.WaitAsync(cts.Token);
+                                }
+
+                                byte[] ok = JsonSerializer.SerializeToUtf8Bytes(ToolEnvelope.Success(), GatewayProtocol.WireJsonOptions);
+                                await HttpWireCodec.WriteResponseAsync(s, 200, ok, cts.Token);
+                            }
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    });
+                }
+            });
+
+            static async Task<string> SendRawAsync(int targetPort, byte[] requestBytes)
+            {
+                using var c = new TcpClient();
+                await c.ConnectAsync(IPAddress.Loopback, targetPort);
+                await using NetworkStream cs = c.GetStream();
+                await cs.WriteAsync(requestBytes);
+                await cs.FlushAsync();
+                c.Client.Shutdown(SocketShutdown.Send);
+                using var reader = new StreamReader(cs, Encoding.UTF8);
+                return await reader.ReadToEndAsync();
+            }
+
+            byte[] holdReq = Encoding.ASCII.GetBytes($"GET /hold HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            Task<string> held1 = SendRawAsync(port, holdReq);
+            Task<string> held2 = SendRawAsync(port, holdReq);
+            await twoActive.Task.WaitAsync(cts.Token);
+
+            // 3rd connection must be rejected immediately with 503 while 2 slots are held
+            byte[] probeReq = Encoding.ASCII.GetBytes($"GET /_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            string overloadResp = await SendRawAsync(port, probeReq);
+            AssertTrue(overloadResp.StartsWith("HTTP/1.1 503 Service Unavailable", StringComparison.Ordinal), "Saturated server returns HTTP 503");
+            AssertTrue(overloadResp.Contains("\"code\":\"service_unavailable\"", StringComparison.Ordinal), "503 envelope carries service_unavailable code");
+
+            // Release held slots and verify recovery
+            releaseHeld.TrySetResult();
+            string held1Resp = await held1;
+            string held2Resp = await held2;
+            AssertTrue(held1Resp.StartsWith("HTTP/1.1 200 OK", StringComparison.Ordinal), "Held request 1 completes with 200");
+            AssertTrue(held2Resp.StartsWith("HTTP/1.1 200 OK", StringComparison.Ordinal), "Held request 2 completes with 200");
+
+            string recoveredResp = await SendRawAsync(port, probeReq);
+            AssertTrue(recoveredResp.StartsWith("HTTP/1.1 200 OK", StringComparison.Ordinal), "Slot release allows subsequent 200 OK");
+
+            string badHeadResp = await SendRawAsync(port, nonAsciiHead);
+            AssertTrue(badHeadResp.StartsWith("HTTP/1.1 400 Bad Request", StringComparison.Ordinal), "Non-ASCII head returns HTTP 400");
+            AssertTrue(badHeadResp.Contains("\"code\":\"bad_request\"", StringComparison.Ordinal), "400 envelope carries bad_request code");
+
+            cts.Cancel();
+            listener.Stop();
+            await acceptLoop;
+        }
+        finally
+        {
+            releaseHeld.TrySetResult();
+            listener.Stop();
         }
     }
 
