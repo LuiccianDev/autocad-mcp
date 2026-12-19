@@ -489,36 +489,16 @@ internal static class DatabaseHelpers
     internal static double ToRadians(double degrees) => degrees * (Math.PI / 180.0);
 
     /// <summary>
-    /// Walks any existing ancestor directories and leaf file for <paramref name="fullPath"/> and rejects
-    /// symbolic links or NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>).
+    /// Walks every ancestor directory and leaf component for <paramref name="fullPath"/> and rejects
+    /// symbolic links, NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>), or mapped network drives.
     /// </summary>
     internal static void EnsureNoReparsePoints(string fullPath)
     {
-        if (string.IsNullOrWhiteSpace(fullPath))
+        if (!SecurityPolicy.TryEnsureNoReparsePoints(fullPath, out string? error))
         {
-            return;
-        }
-
-        string current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        while (!string.IsNullOrEmpty(current))
-        {
-            if (File.Exists(current) || Directory.Exists(current))
-            {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                {
-                    throw new AcadGatewayException(
-                        "invalid_path",
-                        $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.");
-                }
-            }
-
-            string? parent = Path.GetDirectoryName(current);
-            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
-            {
-                break;
-            }
-
-            current = parent;
+            throw new AcadGatewayException(
+                "invalid_path",
+                error ?? $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.");
         }
     }
 }

@@ -28,6 +28,7 @@ internal static class Program
         Run("CommandLineState classifies idle, active prompt, dialog bit, and timeout", TestCommandLineState);
         Run("LispSyntax and GatewayProtocol validate delimiters, NUL bytes, timeouts, and error status mapping", TestLispSyntaxAndProtocol);
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
+        Run("SecurityPolicy.TryEnsureNoReparsePoints rejects dangling symlinks, ancestor symlinks, and network drives", TestReparsePointValidation);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
@@ -630,6 +631,88 @@ internal static class Program
             if (Directory.Exists(dir))
             {
                 Directory.Delete(dir, recursive: true);
+            }
+        }
+    }
+
+    private static void TestReparsePointValidation()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"acad_reparse_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string realDir = Path.Combine(tempDir, "real_dir");
+            Directory.CreateDirectory(realDir);
+            string existingFile = Path.Combine(realDir, "existing.dwg");
+            File.WriteAllText(existingFile, "dwg", Encoding.UTF8);
+
+            // Valid existing file and valid non-existent nested target should pass.
+            AssertTrue(
+                SecurityPolicy.TryEnsureNoReparsePoints(existingFile, out string? existingErr),
+                $"Existing regular file accepted (got error: {existingErr})");
+            AssertTrue(existingErr is null, "Existing regular file error is null");
+
+            string validNonExistent = Path.Combine(tempDir, "new_folder", "nested", "plan.dwg");
+            AssertTrue(
+                SecurityPolicy.TryEnsureNoReparsePoints(validNonExistent, out string? nonExistentErr),
+                $"Valid non-existent nested target accepted (got error: {nonExistentErr})");
+            AssertTrue(nonExistentErr is null, "Valid non-existent target error is null");
+
+            // Dangling file symlink should be rejected.
+            string danglingFileLink = Path.Combine(tempDir, "dangling_file.dwg");
+            File.CreateSymbolicLink(danglingFileLink, Path.Combine(tempDir, "missing_target.dwg"));
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(danglingFileLink, out string? danglingFileErr),
+                "Dangling file symlink rejected");
+            AssertTrue(!string.IsNullOrWhiteSpace(danglingFileErr), "Dangling file symlink provides error message");
+
+            // Dangling .bak sibling symlink should be rejected.
+            string danglingBakLink = Path.Combine(tempDir, "drawing.bak");
+            File.CreateSymbolicLink(danglingBakLink, Path.Combine(tempDir, "missing_backup.bak"));
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(
+                    Path.ChangeExtension(Path.Combine(tempDir, "drawing.dwg"), ".bak"),
+                    out string? danglingBakErr),
+                "Dangling .bak sibling symlink rejected");
+            AssertTrue(!string.IsNullOrWhiteSpace(danglingBakErr), "Dangling .bak sibling provides error message");
+
+            // Dangling directory symlink (both directly and as an ancestor) should be rejected.
+            string danglingDirLink = Path.Combine(tempDir, "dangling_dir");
+            Directory.CreateSymbolicLink(danglingDirLink, Path.Combine(tempDir, "missing_dir"));
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(danglingDirLink, out string? danglingDirErr),
+                "Dangling directory symlink rejected");
+            AssertTrue(!string.IsNullOrWhiteSpace(danglingDirErr), "Dangling directory symlink provides error message");
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(Path.Combine(danglingDirLink, "sub", "plan.dwg"), out _),
+                "Target beneath dangling directory symlink rejected");
+
+            // Nested ancestor symlink pointing to an existing directory should be rejected.
+            string ancestorLink = Path.Combine(tempDir, "ancestor_link");
+            Directory.CreateSymbolicLink(ancestorLink, realDir);
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(Path.Combine(ancestorLink, "existing.dwg"), out _),
+                "Existing file through ancestor symlink rejected");
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(Path.Combine(ancestorLink, "sub", "new.dwg"), out _),
+                "Non-existent child through nested ancestor symlink rejected");
+
+            // Mapped network drive rejection (using deterministic driveTypeResolver).
+            AssertTrue(
+                !SecurityPolicy.TryEnsureNoReparsePoints(@"Z:\drawings\plan.dwg", out string? netErr, _ => DriveType.Network),
+                "Mapped network drive rejected");
+            AssertTrue(
+                netErr is not null && netErr.Contains("network", StringComparison.OrdinalIgnoreCase),
+                "Network drive rejection message mentions network");
+            AssertTrue(
+                SecurityPolicy.TryEnsureNoReparsePoints(validNonExistent, out string? fixedErr, _ => DriveType.Fixed),
+                $"Fixed drive accepted (got error: {fixedErr})");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
             }
         }
     }

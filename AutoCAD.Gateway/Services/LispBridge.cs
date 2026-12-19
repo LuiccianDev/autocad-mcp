@@ -139,8 +139,7 @@ public static class LispBridge
             throw new AcadGatewayException("bad_argument", $"Syntax error in '{normPath}': {syntaxError}");
         }
 
-        string escaped = EscapeLispString(normPath.Replace('\\', '/'));
-        LispEvalResult res = await EvalAsync($"(load {escaped})", timeoutMs, cancellationToken).ConfigureAwait(false);
+        LispEvalResult res = await EvalAsync(source, timeoutMs, cancellationToken).ConfigureAwait(false);
         return res with { FilePath = normPath };
     }
 
@@ -246,26 +245,6 @@ public static class LispBridge
             Requests.TryRemove(token, out _);
             EvaluationGate.Release();
         }
-    }
-
-    private static string EscapeLispString(string value)
-    {
-        var sb = new StringBuilder(value.Length + 2);
-        sb.Append('"');
-        foreach (char c in value)
-        {
-            switch (c)
-            {
-                case '\\': sb.Append("\\\\"); break;
-                case '"': sb.Append("\\\""); break;
-                case '\n':
-                case '\r': sb.Append(' '); break;
-                default: sb.Append(c); break;
-            }
-        }
-
-        sb.Append('"');
-        return sb.ToString();
     }
 
     private static async Task TryCancelActiveCommandAsync()

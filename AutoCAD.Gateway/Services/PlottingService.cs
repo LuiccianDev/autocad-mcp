@@ -144,6 +144,7 @@ public static class PlottingService
             piv.Validate(pi);
 
             // Mutate disk only after all document, layout, and PlotInfo validations have passed.
+            DatabaseHelpers.EnsureNoReparsePoints(normPdf);
             string? parentDir = Path.GetDirectoryName(normPdf);
             if (!string.IsNullOrEmpty(parentDir))
             {

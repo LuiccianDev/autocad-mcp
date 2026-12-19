@@ -242,6 +242,7 @@ public static class DocumentControlService
             }
 
             DatabaseHelpers.EnsureNoReparsePoints(validatedSavePath);
+            DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(validatedSavePath, ".bak"));
 
             saveAsPath = validatedSavePath;
             save = true;
@@ -289,6 +290,9 @@ public static class DocumentControlService
                         "bad_argument",
                         $"Unsaved drawing '{closedName}' requires an explicit 'save_as' .dwg path to save before closing.");
                 }
+
+                DatabaseHelpers.EnsureNoReparsePoints(destination);
+                DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(destination, ".bak"));
 
                 doc.CloseAndSave(destination);
             }
@@ -543,6 +547,7 @@ public static class DocumentControlService
             }
 
             DatabaseHelpers.EnsureNoReparsePoints(normPath);
+            DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(normPath, ".bak"));
             validatedPath = normPath;
         }
 
@@ -607,6 +612,10 @@ public static class DocumentControlService
                     $"Overwriting '{targetPath}' from an unmanaged drawing requires allow_edit_document.");
             }
 
+            string bakPath = Path.ChangeExtension(targetPath, ".bak");
+            DatabaseHelpers.EnsureNoReparsePoints(targetPath);
+            DatabaseHelpers.EnsureNoReparsePoints(bakPath);
+
             // Defer directory creation until every document, Edit Guard, revision, and overwrite check succeeds.
             string? parent = Path.GetDirectoryName(targetPath);
             if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
@@ -620,6 +629,7 @@ public static class DocumentControlService
 
                 Directory.CreateDirectory(parent);
                 DatabaseHelpers.EnsureNoReparsePoints(targetPath);
+                DatabaseHelpers.EnsureNoReparsePoints(bakPath);
             }
 
             using DocumentLock docLock = doc.LockDocument();

@@ -407,4 +407,148 @@ public static class SecurityPolicy
 
         return true;
     }
+
+    /// <summary>
+    /// Walks every ancestor directory and leaf component of <paramref name="fullPath"/> and rejects
+    /// symbolic links, NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>), or mapped network drives.
+    /// </summary>
+    /// <param name="fullPath">Absolute local path to inspect.</param>
+    /// <param name="error">Human-readable rejection reason on failure.</param>
+    /// <param name="driveTypeResolver">Optional drive-type resolver override for deterministic unit testing.</param>
+    public static bool TryEnsureNoReparsePoints(
+        string? fullPath,
+        out string? error,
+        Func<string, DriveType>? driveTypeResolver = null)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return true;
+        }
+
+        string trimmed = fullPath.Trim();
+        string? root = Path.GetPathRoot(trimmed);
+        if (string.IsNullOrEmpty(root) &&
+            trimmed.Length >= 3 &&
+            char.IsAsciiLetter(trimmed[0]) &&
+            trimmed[1] == ':' &&
+            trimmed[2] is '\\' or '/')
+        {
+            root = $"{trimmed[0]}:\\";
+        }
+
+        if (!string.IsNullOrEmpty(root) && (driveTypeResolver is not null || OperatingSystem.IsWindows()))
+        {
+            try
+            {
+                DriveType driveType = driveTypeResolver is not null
+                    ? driveTypeResolver(root)
+                    : new DriveInfo(root).DriveType;
+                if (driveType == DriveType.Network)
+                {
+                    error = $"Mapped network drives are not permitted for path '{fullPath}'.";
+                    return false;
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Ignore non-drive roots when probing drive type.
+            }
+            catch (IOException)
+            {
+                // Drive root unavailable; continue inspecting path components.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                error = $"Access denied inspecting drive root for path '{fullPath}'.";
+                return false;
+            }
+        }
+
+        string current = trimmed;
+        if (string.IsNullOrEmpty(root) || !string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
+        {
+            current = current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (IsReparsePointOrSymlink(current, out bool accessDenied))
+            {
+                error = $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.";
+                return false;
+            }
+
+            if (accessDenied)
+            {
+                error = $"Access denied inspecting path component '{current}' along '{fullPath}'.";
+                return false;
+            }
+
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+
+            current = parent;
+        }
+
+        return true;
+    }
+
+    private static bool IsReparsePointOrSymlink(string path, out bool accessDenied)
+    {
+        accessDenied = false;
+
+        try
+        {
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                return true;
+            }
+        }
+        catch (FileNotFoundException)
+        {
+            // Component does not exist, or on POSIX may be a dangling symbolic link.
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Ancestor directory does not exist yet.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            accessDenied = true;
+            return false;
+        }
+        catch (IOException)
+        {
+            // Fall through to LinkTarget probe for broken junctions or special reparse points.
+        }
+
+        try
+        {
+            if (new FileInfo(path).LinkTarget is not null)
+            {
+                return true;
+            }
+        }
+        catch (FileNotFoundException)
+        {
+        }
+        catch (DirectoryNotFoundException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+            accessDenied = true;
+            return false;
+        }
+        catch (IOException)
+        {
+        }
+
+        return false;
+    }
 }
