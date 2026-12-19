@@ -15,8 +15,14 @@ internal static class Program
     private static int _passed;
     private static int _failed;
 
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
+        if (args.Length == 1 && string.Equals(args[0], "--export-metadata", StringComparison.Ordinal))
+        {
+            Console.WriteLine(CrossRuntimeParityTests.ExportDotNetMetadataJson());
+            return 0;
+        }
+
         Run("HttpRequestGuard.Authorize allows valid loopback GET and POST", TestAuthorizeValid);
         Run("HttpRequestGuard.Authorize rejects bad/empty tokens, DNS rebinding hosts, Origin/Referer, and non-JSON POST", TestAuthorizeRejections);
         Run("HttpRequestGuard.Admit checks auth before body limits, maps 405/415 codes, and enforces framing rules", TestAdmitFraming);
@@ -33,6 +39,8 @@ internal static class Program
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
+        await GatewayClientHttpTests.RunAllAsync(Run, RunAsync);
+        await CrossRuntimeParityTests.RunAllAsync(Run, RunAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -414,14 +422,20 @@ internal static class Program
         AssertTrue(SecurityPolicy.IntersectsBbox(0, 0, 10, 10, 5, 5, 15, 15), "Overlapping bboxes intersect");
         AssertTrue(!SecurityPolicy.IntersectsBbox(0, 0, 10, 10, 11, 11, 20, 20), "Disjoint bboxes do not intersect");
 
-        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg", out _, out _, ".dwg"), "Valid local .dwg accepted");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg", out string normDwg, out _, ".dwg"), "Valid local .dwg accepted");
+        AssertEqual(@"C:\drawings\plan.dwg", normDwg, "Canonical Windows path preserved across OS platforms");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath("C:/drawings//sub/plan.dwg", out string normSlashDwg, out _, ".dwg"), "Forward-slash Windows path accepted");
+        AssertEqual(@"C:\drawings\sub\plan.dwg", normSlashDwg, "Forward-slash Windows path normalized to canonical backslashes");
         AssertTrue(SecurityPolicy.IsValidSymbolName("ARCH-WALLS"), "Valid layer name accepted");
         AssertTrue(!SecurityPolicy.IsValidSymbolName("BAD\nLAYER"), "Control char in symbol name rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\..\secret.dwg", out _, out _, ".dwg"), "Parent traversal rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"\\server\share\plan.dwg", out _, out _, ".dwg"), "UNC share rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg:stream", out _, out _, ".dwg"), "Alternate data stream rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\script.exe", out _, out _, ".dwg"), "Disallowed extension rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\my.folder\plan", out _, out _, ".dwg"), "Extensionless file under dotted directory rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath("relative\\plan.dwg", out _, out _, ".dwg"), "Relative path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("C:plan.dwg", out _, out _, ".dwg"), "Drive-relative Windows path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("/etc/passwd", out _, out _, ".dwg"), "POSIX absolute path rejected");
 
         AssertEqual(200, SecurityPolicy.MaxTableRows, "Table row cap enforced at 200");
         AssertEqual(50, SecurityPolicy.MaxTableCols, "Table column cap enforced at 50");

@@ -377,7 +377,7 @@ public static class SecurityPolicy
             char.IsAsciiLetter(trimmed[0]) &&
             trimmed[1] == ':' &&
             trimmed[2] is '\\' or '/';
-        if (!isWinDriveAbs || !Path.IsPathFullyQualified(trimmed))
+        if (!isWinDriveAbs || (OperatingSystem.IsWindows() && !Path.IsPathFullyQualified(trimmed)))
         {
             error = "File path must be an absolute local Windows path (for example C:\\folder\\file).";
             return false;
@@ -385,7 +385,9 @@ public static class SecurityPolicy
 
         try
         {
-            normalized = Path.GetFullPath(trimmed);
+            normalized = OperatingSystem.IsWindows()
+                ? Path.GetFullPath(trimmed)
+                : NormalizeWindowsDrivePathPosix(trimmed, segments);
         }
         catch (Exception ex)
         {
@@ -395,7 +397,9 @@ public static class SecurityPolicy
 
         if (allowedExtensions is { Length: > 0 })
         {
-            string ext = Path.GetExtension(normalized);
+            int lastSep = normalized.LastIndexOf('\\');
+            string fileName = lastSep >= 0 ? normalized[(lastSep + 1)..] : normalized;
+            string ext = Path.GetExtension(fileName);
             bool allowed = allowedExtensions.Any(e =>
                 string.Equals(e, ext, StringComparison.OrdinalIgnoreCase));
             if (!allowed)
@@ -406,5 +410,16 @@ public static class SecurityPolicy
         }
 
         return true;
+    }
+
+    private static string NormalizeWindowsDrivePathPosix(string trimmed, string[] segments)
+    {
+        if (segments.Length <= 1)
+        {
+            return $"{trimmed[0]}:\\";
+        }
+
+        string joined = string.Join('\\', segments);
+        return trimmed[^1] is '\\' or '/' ? $"{joined}\\" : joined;
     }
 }

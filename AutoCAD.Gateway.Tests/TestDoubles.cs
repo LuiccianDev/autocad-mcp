@@ -6,7 +6,7 @@ using AutoCAD.McpServer.Services;
 
 namespace AutoCAD.Gateway.Tests;
 
-internal sealed record RecordedGatewayCall(string Route, string Body);
+internal sealed record RecordedGatewayCall(string Route, string Body, int? TimeoutMs = null);
 
 internal sealed class RecordingGatewayClient : IAutoCADGatewayClient
 {
@@ -32,7 +32,7 @@ internal sealed class RecordingGatewayClient : IAutoCADGatewayClient
 
     public Task<string> PostJsonAsync(string endpoint, string json, int? timeoutMs = null, CancellationToken cancellationToken = default)
     {
-        Calls.Add(new($"POST:{endpoint}", json));
+        Calls.Add(new($"POST:{endpoint}", json, timeoutMs));
         return Task.FromResult(JsonSerializer.Serialize(new { status = "success", ok = true, route = endpoint }));
     }
 }
