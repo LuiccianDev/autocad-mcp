@@ -266,7 +266,14 @@ internal static class Program
 
         AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://localhost:5077", out Uri? normalized), "Valid HTTP URL");
         AssertEqual("http://localhost:5077/", normalized!.AbsoluteUri, "Normalized trailing slash");
+        AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055", out Uri? ipv4), "Valid IPv4 loopback URL");
+        AssertEqual("http://127.0.0.1:5055/", ipv4!.AbsoluteUri, "Normalized IPv4 trailing slash");
         AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("file:///C:/temp", out _), "Non-HTTP URL rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://user:pass@127.0.0.1:5055", out _), "URL with UserInfo rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055?foo=1", out _), "URL with Query rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055#frag", out _), "URL with Fragment rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://[::1]:5055", out _), "IPv6 [::1] loopback URL rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.2:5055", out _), "Non-127.0.0.1 loopback IP rejected");
     }
 
     private static void TestQueryCursor()
@@ -311,6 +318,17 @@ internal static class Program
             Directory.CreateDirectory(tempDir);
             File.WriteAllText(Path.Combine(tempDir, "99999.json"), "{\"pid\":99999,\"port\":5055,\"token\":\"old\"}");
             File.WriteAllText(Path.Combine(tempDir, "100.json"), "not-json");
+            string[] nonStrictPidFiles =
+            [
+                Path.Combine(tempDir, "+200.json"),
+                Path.Combine(tempDir, "-1.json"),
+                Path.Combine(tempDir, "  200 .json"),
+                Path.Combine(tempDir, "0.json"),
+            ];
+            File.WriteAllText(nonStrictPidFiles[0], "{\"pid\":200,\"port\":5190,\"token\":\"tok-plus\",\"started_utc\":\"2099-01-01T00:00:00Z\"}");
+            File.WriteAllText(nonStrictPidFiles[1], "{\"pid\":-1,\"port\":5191,\"token\":\"tok-neg\",\"started_utc\":\"2099-01-01T00:00:00Z\"}");
+            File.WriteAllText(nonStrictPidFiles[2], "{\"pid\":200,\"port\":5192,\"token\":\"tok-space\",\"started_utc\":\"2099-01-01T00:00:00Z\"}");
+            File.WriteAllText(nonStrictPidFiles[3], "{\"pid\":0,\"port\":5193,\"token\":\"tok-zero\",\"started_utc\":\"2099-01-01T00:00:00Z\"}");
 
             Func<int, bool> alive = pid => pid is 100 or 200 or 300;
             InstanceDiscovery.Publish(new InstanceDescriptor
@@ -323,6 +341,10 @@ internal static class Program
             }, tempDir, alive);
 
             AssertTrue(!File.Exists(Path.Combine(tempDir, "99999.json")), "Dead PID pruned");
+            foreach (string ignoredFile in nonStrictPidFiles)
+            {
+                AssertTrue(File.Exists(ignoredFile), $"Non-ASCII-digit or non-positive PID stem left untouched by prune: {Path.GetFileName(ignoredFile)}");
+            }
 
             InstanceDiscovery.Publish(new InstanceDescriptor
             {
@@ -335,7 +357,11 @@ internal static class Program
 
             var newest = InstanceDiscovery.FindNewestLive(tempDir, alive);
             AssertTrue(newest is not null, "Newest live instance found");
-            AssertEqual(300, newest!.Pid, "Newest PID");
+            AssertEqual(300, newest!.Pid, "Newest PID ignores non-strict PID stems");
+            AssertTrue(InstanceDiscovery.FindLiveByPort(5190, tempDir, _ => true) is null, "+200.json ignored by discovery");
+            AssertTrue(InstanceDiscovery.FindLiveByPort(5191, tempDir, _ => true) is null, "-1.json ignored by discovery");
+            AssertTrue(InstanceDiscovery.FindLiveByPort(5192, tempDir, _ => true) is null, "space-padded PID stem ignored by discovery");
+            AssertTrue(InstanceDiscovery.FindLiveByPort(5193, tempDir, _ => true) is null, "0.json ignored by discovery");
 
             var byPort = InstanceDiscovery.FindLiveByPort(5100, tempDir, alive);
             AssertTrue(byPort is not null, "Port-matched instance found");
@@ -562,6 +588,11 @@ internal static class Program
         }
 
         AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://evil.example:5055", out _), "Non-loopback host rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://[::1]:5055", out _), "IPv6 [::1] host rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.2:5055", out _), "127.0.0.2 host rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://user:pass@127.0.0.1:5055", out _), "UserInfo rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055?x=1", out _), "Query rejected");
+        AssertTrue(!GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055#top", out _), "Fragment rejected");
         AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://127.0.0.1:5055", out _), "127.0.0.1 loopback accepted");
         AssertTrue(GatewayProtocol.TryNormalizeHttpUrl("http://localhost:5077", out _), "localhost loopback accepted");
 

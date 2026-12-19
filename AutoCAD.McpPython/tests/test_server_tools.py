@@ -777,3 +777,161 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
     # Omitting space when layout_name is supplied infers paper space automatically.
     await insert_raster_image(r"C:\assets\logo.png", 10, 20, layout_name="SHEET 01")
     assert posts[-1][1]["space"] == "paper"
+
+
+def test_loopback_url_validation_rejects_ipv6_and_components(tmp_path, monkeypatch):
+    from autocad_mcp.client import _normalize_http_url
+
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+
+    assert _normalize_http_url("http://127.0.0.1:5055") == ("http://127.0.0.1:5055/", 5055)
+    assert _normalize_http_url("http://localhost:5077") == ("http://localhost:5077/", 5077)
+    assert _normalize_http_url("http://[::1]:5055") is None
+    assert _normalize_http_url("http://127.0.0.2:5055") is None
+    assert _normalize_http_url("http://user:pass@127.0.0.1:5055") is None
+    assert _normalize_http_url("http://127.0.0.1:5055?a=1") is None
+    assert _normalize_http_url("http://127.0.0.1:5055#frag") is None
+
+    client = AutoCADGatewayClient(base_url="http://[::1]:5055", instance_dir=tmp_path)
+    assert client.base_url == "http://127.0.0.1:5055/"
+
+
+def test_discover_live_instance_stale_reused_pid_and_fallbacks(tmp_path):
+    from datetime import datetime, timezone
+
+    (tmp_path / "0.json").write_text(
+        json.dumps({"pid": 0, "port": 5100, "token": "tok-zero", "started_utc": "2026-11-21T12:00:00Z"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "200.json").write_text(
+        json.dumps({"pid": 200, "port": 5120, "token": "tok-stale", "started_utc": "2026-11-21T10:00:00Z"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "300.json").write_text(
+        json.dumps({"pid": 300, "port": 5130, "token": "tok-fresh", "started_utc": "2026-11-21T09:59:00Z"}),
+        encoding="utf-8",
+    )
+
+    # PID 200 started 10s after its descriptor (reused PID) -> skipped; PID 300 started 4s after -> kept.
+    start_times = {
+        200: datetime(2026, 11, 21, 10, 0, 10, tzinfo=timezone.utc),
+        300: datetime(2026, 11, 21, 9, 59, 4, tzinfo=timezone.utc),
+    }
+    found = discover_live_instance(
+        tmp_path,
+        pid_alive_fn=lambda pid: pid in (0, 200, 300),
+        process_start_time_fn=lambda pid: start_times.get(pid),
+    )
+    assert found is not None
+    assert found["pid"] == 300
+    assert found["token"] == "tok-fresh"
+
+    # When start time is unavailable (None), descriptor is not dropped as stale.
+    found_none = discover_live_instance(
+        tmp_path,
+        pid_alive_fn=lambda pid: pid == 200,
+        process_start_time_fn=lambda _: None,
+    )
+    assert found_none is not None
+    assert found_none["pid"] == 200
+
+    # Custom pid_alive_fn without process_start_time_fn skips OS start-time lookup.
+    found_custom_alive = discover_live_instance(
+        tmp_path,
+        pid_alive_fn=lambda pid: pid == 200,
+    )
+    assert found_custom_alive is not None
+    assert found_custom_alive["pid"] == 200
+
+    # Descriptor without started_utc uses mtime for sorting and does not trigger stale-PID check.
+    no_started_dir = tmp_path / "no_started"
+    no_started_dir.mkdir()
+    (no_started_dir / "400.json").write_text(
+        json.dumps({"pid": 400, "port": 5140, "token": "tok-400"}),
+        encoding="utf-8",
+    )
+    called_start_check = []
+    found_no_started = discover_live_instance(
+        no_started_dir,
+        pid_alive_fn=lambda pid: pid == 400,
+        process_start_time_fn=lambda pid: called_start_check.append(pid) or datetime(2099, 1, 1, tzinfo=timezone.utc),
+    )
+    assert found_no_started is not None
+    assert found_no_started["pid"] == 400
+    assert called_start_check == []
+
+
+def test_process_start_time_helpers_windows_and_linux():
+    from datetime import datetime, timezone
+    import os
+    import sys
+    from autocad_mcp.client import (
+        _filetime_to_utc,
+        _get_process_start_time_utc,
+        _parse_linux_proc_start_time_utc,
+    )
+
+    # Windows FILETIME: 1970-01-01T00:00:00Z = 116444736000000000 ticks = 0x019DB1DE_D53E8000
+    assert _filetime_to_utc(0x019DB1DE, 0xD53E8000) == datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    # 2026-11-21T10:00:00Z = 1795255200 Unix seconds
+    expected_dt = datetime(2026, 11, 21, 10, 0, 0, tzinfo=timezone.utc)
+    ticks = int((expected_dt - datetime(1601, 1, 1, tzinfo=timezone.utc)).total_seconds() * 10_000_000)
+    assert _filetime_to_utc(ticks >> 32, ticks & 0xFFFFFFFF) == expected_dt
+    assert _filetime_to_utc(0, 0) is None
+    assert _filetime_to_utc(-1, 0) is None
+
+    # Linux /proc/{pid}/stat with spaces and parentheses in comm field; field 22 (index 19 after ')') = 2500 ticks
+    after_comm = "S " + " ".join(["0"] * 18) + " 2500 0 0"
+    proc_pid_stat = f"1234 (my (weird) proc) {after_comm}\n"
+    proc_stat = "cpu 1 2 3\nbtime 1700000000\nprocesses 42\n"
+    parsed = _parse_linux_proc_start_time_utc(proc_pid_stat, proc_stat, clk_tck=100)
+    assert parsed == datetime.fromtimestamp(1700000025.0, tz=timezone.utc)
+    assert _parse_linux_proc_start_time_utc("1234 broken", proc_stat, clk_tck=100) is None
+    assert _parse_linux_proc_start_time_utc(proc_pid_stat, "cpu 1 2 3\n", clk_tck=100) is None
+    assert _parse_linux_proc_start_time_utc(proc_pid_stat, proc_stat, clk_tck=0) is None
+
+    if sys.platform.startswith("linux"):
+        own_start = _get_process_start_time_utc(os.getpid())
+        assert own_start is not None
+        assert own_start.tzinfo == timezone.utc
+
+
+def test_gateway_client_cache_invalidates_immediately_on_env_change(tmp_path, monkeypatch):
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "101.json").write_text(
+        json.dumps({"pid": 101, "port": 5101, "token": "tok-a", "started_utc": "2026-11-21T10:00:00Z"}),
+        encoding="utf-8",
+    )
+    (dir_b / "102.json").write_text(
+        json.dumps({"pid": 102, "port": 5102, "token": "tok-b", "started_utc": "2026-11-21T10:00:00Z"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("autocad_mcp.client.is_pid_alive", lambda pid: pid in (101, 102))
+    monkeypatch.setattr("autocad_mcp.client._get_process_start_time_utc", lambda _: None)
+
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("AUTOCAD_GATEWAY_INSTANCE_DIR", str(dir_a))
+
+    client = AutoCADGatewayClient()
+    assert client._resolve_connection() == ("http://127.0.0.1:5101/", "tok-a")
+
+    # Changing AUTOCAD_GATEWAY_INSTANCE_DIR invalidates cache immediately without waiting for TTL.
+    monkeypatch.setenv("AUTOCAD_GATEWAY_INSTANCE_DIR", str(dir_b))
+    assert client._resolve_connection() == ("http://127.0.0.1:5102/", "tok-b")
+
+    # Changing AUTOCAD_GATEWAY_PORT / TOKEN / URL also invalidates immediately.
+    monkeypatch.setenv("AUTOCAD_GATEWAY_PORT", "5222")
+    monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "env-tok-1")
+    assert client._resolve_connection() == ("http://127.0.0.1:5222/", "env-tok-1")
+
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+    monkeypatch.setenv("AUTOCAD_GATEWAY_URL", "http://localhost:5333")
+    monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "env-tok-2")
+    assert client._resolve_connection() == ("http://localhost:5333/", "env-tok-2")
