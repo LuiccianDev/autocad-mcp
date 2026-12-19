@@ -43,10 +43,7 @@ public static class InstanceDiscovery
         try
         {
             FileAttributes attrs = File.GetAttributes(path);
-            if ((attrs & FileAttributes.ReparsePoint) != 0)
-            {
-                return true;
-            }
+            return (attrs & FileAttributes.ReparsePoint) != 0;
         }
         catch (FileNotFoundException)
         {
@@ -133,6 +130,29 @@ public static class InstanceDiscovery
         return security;
     }
 
+    private static FileStream CreateSecureTempFile(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return new FileInfo(path).Create(
+                FileMode.CreateNew,
+                FileSystemRights.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                FileOptions.None,
+                BuildOwnerOnlyFileSecurity());
+        }
+
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            UnixCreateMode = OwnerOnlyFileMode,
+        };
+        return new FileStream(path, options);
+    }
+
     private static DirectoryInfo EnsureSecureDirectory(string dir)
     {
         if (HasReparsePointInPath(dir))
@@ -206,24 +226,8 @@ public static class InstanceDiscovery
 
         try
         {
-            var options = new FileStreamOptions
+            using (FileStream fs = CreateSecureTempFile(temp))
             {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = FileShare.None,
-            };
-            if (!OperatingSystem.IsWindows())
-            {
-                options.UnixCreateMode = OwnerOnlyFileMode;
-            }
-
-            using (var fs = new FileStream(temp, options))
-            {
-                if (OperatingSystem.IsWindows())
-                {
-                    FileSystemAclExtensions.SetAccessControl(fs, BuildOwnerOnlyFileSecurity());
-                }
-
                 fs.Write(payload, 0, payload.Length);
                 fs.Flush();
             }
