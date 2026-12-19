@@ -139,17 +139,22 @@ def _normalize_http_url(raw: str | None) -> tuple[str, int | None] | None:
         host = (parsed.hostname or "").lower()
     except ValueError:
         return None
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
         return None
     if parsed.params or parsed.query or parsed.fragment or parsed.username or parsed.password:
         return None
     if host not in ("127.0.0.1", "localhost", "::1"):
         return None
+    default_port = 443 if scheme == "https" else 80
     if port is None:
-        port = 443 if parsed.scheme.lower() == "https" else 80
+        port = default_port
     elif not (1 <= port <= 65535):
         return None
-    return candidate.rstrip("/") + "/", port
+    canonical_host = "127.0.0.1" if host == "localhost" else (f"[{host}]" if ":" in host else host)
+    netloc = canonical_host if parsed.port is None and port == default_port else f"{canonical_host}:{port}"
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}/", port
 
 
 def discover_live_instance(
@@ -253,7 +258,9 @@ class AutoCADGatewayClient:
         self._cached_conn: tuple[str, str] | None = None
         self._cached_conn_at: float = 0.0
         self._http_client: httpx.AsyncClient | None = None
-        self._http_client_loop: Any = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
+        self._http_client_lock: asyncio.Lock | None = None
+        self._http_client_lock_loop: asyncio.AbstractEventLoop | None = None
 
         resolved_url, resolved_token = self._resolve_connection(force_refresh=True)
         self.base_url = resolved_url
@@ -264,12 +271,25 @@ class AutoCADGatewayClient:
         self._cached_conn = None
         self._cached_conn_at = 0.0
 
+    def _get_client_lock(self, loop: asyncio.AbstractEventLoop | None) -> asyncio.Lock:
+        if self._http_client_lock is None or self._http_client_lock_loop is not loop:
+            self._http_client_lock = asyncio.Lock()
+            self._http_client_lock_loop = loop
+        return self._http_client_lock
+
     async def aclose(self) -> None:
         """Close the persistent underlying HTTP client if open."""
-        if self._http_client is not None and not self._http_client.is_closed:
-            await self._http_client.aclose()
-        self._http_client = None
-        self._http_client_loop = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        async with self._get_client_lock(loop):
+            old_client = self._http_client
+            self._http_client = None
+            self._http_client_loop = None
+            if old_client is not None and not old_client.is_closed:
+                await old_client.aclose()
 
     async def _get_http_client(self) -> httpx.AsyncClient:
         try:
@@ -278,31 +298,39 @@ class AutoCADGatewayClient:
             loop = None
 
         if (
-            self._http_client is None
-            or self._http_client.is_closed
-            or self._http_client_loop is not loop
+            self._http_client is not None
+            and not self._http_client.is_closed
+            and self._http_client_loop is loop
         ):
-            old_client = self._http_client
-            self._http_client = None
-            self._http_client_loop = None
-            if old_client is not None and not old_client.is_closed:
-                try:
-                    await old_client.aclose()
-                except Exception:
-                    pass
+            return self._http_client
 
-            self._http_client = httpx.AsyncClient(
-                timeout=self.timeout,
-                trust_env=False,
-                follow_redirects=False,
-                limits=httpx.Limits(
-                    max_keepalive_connections=8,
-                    max_connections=16,
-                    keepalive_expiry=30.0,
-                ),
-            )
-            self._http_client_loop = loop
-        return self._http_client
+        async with self._get_client_lock(loop):
+            if (
+                self._http_client is None
+                or self._http_client.is_closed
+                or self._http_client_loop is not loop
+            ):
+                old_client = self._http_client
+                self._http_client = None
+                self._http_client_loop = None
+                if old_client is not None and not old_client.is_closed:
+                    try:
+                        await old_client.aclose()
+                    except Exception:
+                        pass
+
+                self._http_client = httpx.AsyncClient(
+                    timeout=self.timeout,
+                    trust_env=False,
+                    follow_redirects=False,
+                    limits=httpx.Limits(
+                        max_keepalive_connections=8,
+                        max_connections=16,
+                        keepalive_expiry=30.0,
+                    ),
+                )
+                self._http_client_loop = loop
+            return self._http_client
 
     def resolve_timeout(
         self,
@@ -383,6 +411,11 @@ class AutoCADGatewayClient:
             headers[TOKEN_HEADER] = resolved_token
         return headers
 
+    @staticmethod
+    def _is_stale_keepalive_disconnect(ex: httpx.RemoteProtocolError) -> bool:
+        """Return True when the peer closed an idle keep-alive socket before accepting the request."""
+        return "server disconnected without sending a response" in str(ex).lower()
+
     async def _request(
         self,
         method: str,
@@ -392,7 +425,7 @@ class AutoCADGatewayClient:
     ) -> tuple[bool, int | None, str, str]:
         is_post = method.upper() == "POST"
         effective_timeout = self.resolve_timeout(method, endpoint, timeout)
-        max_attempts = 1 if is_post else 2
+        max_attempts = 2
         base_url = self.base_url
 
         for attempt in range(max_attempts):
@@ -421,7 +454,10 @@ class AutoCADGatewayClient:
                 return False, None, "connect_error", base_url
             except httpx.RemoteProtocolError as ex:
                 self.invalidate_discovery_cache()
-                if not is_post and attempt + 1 < max_attempts:
+                can_retry = attempt + 1 < max_attempts and (
+                    not is_post or self._is_stale_keepalive_disconnect(ex)
+                )
+                if can_retry:
                     continue
                 return False, None, str(ex) or type(ex).__name__, base_url
             except httpx.TimeoutException:

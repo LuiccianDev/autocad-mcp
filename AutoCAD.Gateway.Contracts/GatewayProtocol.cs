@@ -141,6 +141,15 @@ public static class GatewayProtocol
             return false;
         }
 
+        if (string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            var builder = new UriBuilder(parsed)
+            {
+                Host = "127.0.0.1",
+            };
+            parsed = builder.Uri;
+        }
+
         string normalized = parsed.AbsoluteUri.EndsWith('/') ? parsed.AbsoluteUri : parsed.AbsoluteUri + "/";
         uri = new Uri(normalized, UriKind.Absolute);
         return true;

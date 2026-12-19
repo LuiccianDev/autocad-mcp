@@ -28,10 +28,11 @@ builder.Logging.ClearProviders();
 builder.Services.AddHttpClient<IAutoCADGatewayClient, AutoCADGatewayClient>(client =>
 {
     client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
-}).ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.HttpClientHandler
+}).ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.SocketsHttpHandler
 {
     UseProxy = false,
     AllowAutoRedirect = false,
+    PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
 });
 
 builder.Services.AddMcpServer(options =>

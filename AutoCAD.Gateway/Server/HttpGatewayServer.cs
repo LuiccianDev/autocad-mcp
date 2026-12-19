@@ -21,8 +21,10 @@ namespace AutoCAD.Gateway.Server;
 public sealed class HttpGatewayServer
 {
     private const int MaxConsecutiveAcceptFailures = 20;
+    private const int MaxRequestsPerConnection = 1000;
     private const long MaxDrainBytes = 8L * GatewayProtocol.MaxBodyBytes;
     private static readonly TimeSpan HeadReadTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan KeepAliveIdleTimeout = TimeSpan.FromSeconds(HttpWireCodec.DefaultKeepAliveTimeoutSeconds);
     private static readonly TimeSpan BodyReadTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(5);
 
@@ -343,106 +345,132 @@ public sealed class HttpGatewayServer
                 client.NoDelay = true;
                 await using NetworkStream stream = client.GetStream();
 
-                HttpHeadReadResult head;
-                using (var headTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                int requestsServed = 0;
+                while (!ct.IsCancellationRequested)
                 {
-                    headTimeout.CancelAfter(HeadReadTimeout);
-                    head = await HttpWireCodec.ReadHeadAsync(stream, GatewayProtocol.MaxHeaderBytes, headTimeout.Token)
-                        .ConfigureAwait(false);
-                }
+                    HttpHeadReadResult head;
+                    using (var headTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        headTimeout.CancelAfter(requestsServed == 0 ? HeadReadTimeout : KeepAliveIdleTimeout);
+                        head = await HttpWireCodec.ReadHeadAsync(stream, GatewayProtocol.MaxHeaderBytes, headTimeout.Token)
+                            .ConfigureAwait(false);
+                    }
 
-                if (head.Closed)
-                {
-                    return;
-                }
+                    if (head.Closed)
+                    {
+                        return;
+                    }
 
-                if (head.HeaderTooLarge)
-                {
-                    await SendRefusalAsync(
-                        client.Client,
+                    if (head.HeaderTooLarge)
+                    {
+                        await SendRefusalAsync(
+                            client.Client,
+                            stream,
+                            431,
+                            "header_too_large",
+                            "HTTP request header exceeds maximum allowed size.",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (!HttpRequestGuard.TryParseHead(
+                        head.HeaderText,
+                        out string method,
+                        out string rawTarget,
+                        out string httpVersion,
+                        out Dictionary<string, string> headers))
+                    {
+                        await SendRefusalAsync(
+                            client.Client,
+                            stream,
+                            400,
+                            "bad_request",
+                            "Malformed HTTP request head.",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    string expectedToken = ActiveToken;
+                    Admission admission = HttpRequestGuard.Admit(
+                        method, headers, expectedToken, sessionPort, GatewayProtocol.MaxBodyBytes);
+
+                    if (!admission.Admitted)
+                    {
+                        byte[] refusal = JsonSerializer.SerializeToUtf8Bytes(admission.Refusal, GatewayProtocol.WireJsonOptions);
+                        await HttpWireCodec.WriteResponseAsync(stream, admission.Status, refusal, ct, keepAlive: false)
+                            .ConfigureAwait(false);
+                        await HttpWireCodec.FinishRefusalAsync(client.Client, stream, MaxDrainBytes, DrainTimeout, ct)
+                            .ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (!HttpRequestGuard.TrySplitTarget(rawTarget, out string path, out Dictionary<string, string> query))
+                    {
+                        await SendRefusalAsync(
+                            client.Client,
+                            stream,
+                            400,
+                            "bad_request",
+                            "Malformed request target.",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    bool hasUnconsumedPipelinedBytes = head.LeftoverBytes.Length > admission.ContentLength;
+
+                    HttpBodyReadResult bodyResult;
+                    using (var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        bodyTimeout.CancelAfter(BodyReadTimeout);
+                        bodyResult = await HttpWireCodec.ReadBodyAsync(
+                            stream, admission.ContentLength, head.LeftoverBytes, bodyTimeout.Token)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (!bodyResult.IsComplete)
+                    {
+                        await SendRefusalAsync(
+                            client.Client,
+                            stream,
+                            400,
+                            "bad_request",
+                            "Incomplete HTTP request body.",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (bodyResult.InvalidUtf8)
+                    {
+                        await SendRefusalAsync(
+                            client.Client,
+                            stream,
+                            400,
+                            "bad_utf8",
+                            "Request body must be valid UTF-8.",
+                            ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    requestsServed++;
+                    bool keepAlive = !ct.IsCancellationRequested &&
+                        requestsServed < MaxRequestsPerConnection &&
+                        !hasUnconsumedPipelinedBytes &&
+                        HttpRequestGuard.ShouldKeepAlive(httpVersion, headers);
+
+                    var (statusCode, responseBody) = await _router.RouteRequestAsync(
+                        method, path, query, bodyResult.Body, sessionPort).ConfigureAwait(false);
+                    await HttpWireCodec.WriteResponseAsync(
                         stream,
-                        431,
-                        "header_too_large",
-                        "HTTP request header exceeds maximum allowed size.",
-                        ct).ConfigureAwait(false);
-                    return;
+                        statusCode,
+                        Encoding.UTF8.GetBytes(responseBody),
+                        ct,
+                        keepAlive: keepAlive).ConfigureAwait(false);
+
+                    if (!keepAlive)
+                    {
+                        return;
+                    }
                 }
-
-                if (!HttpRequestGuard.TryParseHead(
-                    head.HeaderText, out string method, out string rawTarget, out Dictionary<string, string> headers))
-                {
-                    await SendRefusalAsync(
-                        client.Client,
-                        stream,
-                        400,
-                        "bad_request",
-                        "Malformed HTTP request head.",
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                string expectedToken = ActiveToken;
-                Admission admission = HttpRequestGuard.Admit(
-                    method, headers, expectedToken, sessionPort, GatewayProtocol.MaxBodyBytes);
-
-                if (!admission.Admitted)
-                {
-                    byte[] refusal = JsonSerializer.SerializeToUtf8Bytes(admission.Refusal, GatewayProtocol.WireJsonOptions);
-                    await HttpWireCodec.WriteResponseAsync(stream, admission.Status, refusal, ct).ConfigureAwait(false);
-                    await HttpWireCodec.FinishRefusalAsync(client.Client, stream, MaxDrainBytes, DrainTimeout, ct)
-                        .ConfigureAwait(false);
-                    return;
-                }
-
-                if (!HttpRequestGuard.TrySplitTarget(rawTarget, out string path, out Dictionary<string, string> query))
-                {
-                    await SendRefusalAsync(
-                        client.Client,
-                        stream,
-                        400,
-                        "bad_request",
-                        "Malformed request target.",
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                HttpBodyReadResult bodyResult;
-                using (var bodyTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
-                {
-                    bodyTimeout.CancelAfter(BodyReadTimeout);
-                    bodyResult = await HttpWireCodec.ReadBodyAsync(
-                        stream, admission.ContentLength, head.LeftoverBytes, bodyTimeout.Token)
-                        .ConfigureAwait(false);
-                }
-
-                if (!bodyResult.IsComplete)
-                {
-                    await SendRefusalAsync(
-                        client.Client,
-                        stream,
-                        400,
-                        "bad_request",
-                        "Incomplete HTTP request body.",
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                if (bodyResult.InvalidUtf8)
-                {
-                    await SendRefusalAsync(
-                        client.Client,
-                        stream,
-                        400,
-                        "bad_utf8",
-                        "Request body must be valid UTF-8.",
-                        ct).ConfigureAwait(false);
-                    return;
-                }
-
-                var (statusCode, responseBody) = await _router.RouteRequestAsync(
-                    method, path, query, bodyResult.Body, sessionPort).ConfigureAwait(false);
-                await HttpWireCodec.WriteResponseAsync(stream, statusCode, Encoding.UTF8.GetBytes(responseBody), ct)
-                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

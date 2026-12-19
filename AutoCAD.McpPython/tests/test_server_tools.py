@@ -209,7 +209,7 @@ def test_gateway_client_environment_overrides_and_validation(tmp_path, monkeypat
     monkeypatch.setenv("AUTOCAD_GATEWAY_URL", "http://localhost:5060")
     monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "my-custom-token")
     client = AutoCADGatewayClient(instance_dir=tmp_path)
-    assert client.base_url == "http://localhost:5060/"
+    assert client.base_url == "http://127.0.0.1:5060/"
     assert client.token == "my-custom-token"
     assert client._headers()["X-Gateway-Token"] == "my-custom-token"
 
@@ -777,3 +777,184 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
     # Omitting space when layout_name is supplied infers paper space automatically.
     await insert_raster_image(r"C:\assets\logo.png", 10, 20, layout_name="SHEET 01")
     assert posts[-1][1]["space"] == "paper"
+
+
+def test_normalize_http_url_canonicalizes_localhost():
+    from autocad_mcp.client import _normalize_http_url
+
+    assert _normalize_http_url("http://localhost:5055") == ("http://127.0.0.1:5055/", 5055)
+    assert _normalize_http_url("http://LOCALHOST:5060/") == ("http://127.0.0.1:5060/", 5060)
+    assert _normalize_http_url("http://localhost") == ("http://127.0.0.1/", 80)
+    assert _normalize_http_url("http://127.0.0.1:5055") == ("http://127.0.0.1:5055/", 5055)
+    assert _normalize_http_url("http://[::1]:5055") == ("http://[::1]:5055/", 5055)
+    assert _normalize_http_url("http://evil.example:5055") is None
+
+
+@pytest.mark.asyncio
+async def test_concurrent_get_http_client_returns_single_instance(tmp_path, monkeypatch):
+    import asyncio
+
+    created_clients: list[httpx.AsyncClient] = []
+    orig_async_client = httpx.AsyncClient
+
+    def tracking_async_client(*args, **kwargs):
+        instance = orig_async_client(*args, **kwargs)
+        created_clients.append(instance)
+        return instance
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", tracking_async_client)
+
+    client = AutoCADGatewayClient(port=5055, token="t-lock", instance_dir=tmp_path)
+    try:
+        results = await asyncio.gather(*(client._get_http_client() for _ in range(16)))
+        assert len(created_clients) == 1
+        assert all(res is created_clients[0] for res in results)
+    finally:
+        await client.aclose()
+        assert created_clients[0].is_closed
+
+
+@pytest.mark.asyncio
+async def test_post_retries_once_on_stale_keepalive_disconnect_only(tmp_path, monkeypatch):
+    # 1. Stale keep-alive disconnect before response delivery retries once and succeeds.
+    stale_calls = 0
+
+    def stale_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal stale_calls
+        stale_calls += 1
+        if stale_calls == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(200, json={"status": "success", "ok": True, "attempt": stale_calls})
+
+    orig_async_client = httpx.AsyncClient
+
+    def make_patched_client(handler):
+        transport = httpx.MockTransport(handler)
+
+        def _factory(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_async_client(*args, **kwargs)
+
+        return _factory
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", make_patched_client(stale_handler))
+    client = AutoCADGatewayClient(port=5055, token="t-retry", instance_dir=tmp_path)
+    try:
+        res = json.loads(await client.post_json("entities/create", {"type": "line"}))
+        assert res["ok"] is True
+        assert stale_calls == 2
+    finally:
+        await client.aclose()
+
+    # 2. TimeoutException on POST must NEVER retry.
+    timeout_calls = 0
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_calls
+        timeout_calls += 1
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", make_patched_client(timeout_handler))
+    client_timeout = AutoCADGatewayClient(port=5055, token="t-timeout", instance_dir=tmp_path)
+    try:
+        res = json.loads(await client_timeout.post_json("entities/create", {"type": "line"}))
+        assert res["ok"] is False
+        assert timeout_calls == 1
+    finally:
+        await client_timeout.aclose()
+
+    # 3. Partial-response RemoteProtocolError on POST must NEVER retry.
+    partial_calls = 0
+
+    def partial_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal partial_calls
+        partial_calls += 1
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", make_patched_client(partial_handler))
+    client_partial = AutoCADGatewayClient(port=5055, token="t-partial", instance_dir=tmp_path)
+    try:
+        res = json.loads(await client_partial.post_json("entities/create", {"type": "line"}))
+        assert res["ok"] is False
+        assert partial_calls == 1
+    finally:
+        await client_partial.aclose()
+
+
+def test_main_closes_gateway_on_exit(monkeypatch):
+    import autocad_mcp.server as srv
+
+    closed_count = 0
+
+    async def fake_aclose() -> None:
+        nonlocal closed_count
+        closed_count += 1
+
+    monkeypatch.setattr(srv.gateway, "aclose", fake_aclose)
+    monkeypatch.setattr(srv.mcp, "run", lambda transport="stdio": None)
+    srv.main()
+    assert closed_count == 1
+
+    def failing_run(transport: str = "stdio") -> None:
+        raise RuntimeError("stdio stopped")
+
+    monkeypatch.setattr(srv.mcp, "run", failing_run)
+    with pytest.raises(RuntimeError, match="stdio stopped"):
+        srv.main()
+    assert closed_count == 2
+
+
+@pytest.mark.asyncio
+async def test_python_client_reuses_single_keepalive_tcp_connection(tmp_path):
+    import asyncio
+
+    connections_accepted = 0
+    requests_served = 0
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connections_accepted, requests_served
+        connections_accepted += 1
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                content_length = 0
+                for line in head.decode("ascii").split("\r\n"):
+                    if line.lower().startswith("content-length:"):
+                        content_length = int(line.split(":", 1)[1].strip())
+                if content_length > 0:
+                    await reader.readexactly(content_length)
+                requests_served += 1
+                body = json.dumps({"status": "success", "ok": True, "seq": requests_served}).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: keep-alive\r\n"
+                    b"Keep-Alive: timeout=45\r\n\r\n"
+                    + body
+                )
+                writer.write(response)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = AutoCADGatewayClient(base_url=f"http://localhost:{port}", token="tok", instance_dir=tmp_path)
+    try:
+        assert client.base_url == f"http://127.0.0.1:{port}/"
+        for i in range(4):
+            res = json.loads(await client.ping())
+            assert res["ok"] is True
+            assert res["seq"] == i + 1
+        post_res = json.loads(await client.post_json("entities/create", {"type": "line"}))
+        assert post_res["ok"] is True
+        assert post_res["seq"] == 5
+        assert connections_accepted == 1
+    finally:
+        await client.aclose()
+        server.close()
+        await server.wait_closed()
