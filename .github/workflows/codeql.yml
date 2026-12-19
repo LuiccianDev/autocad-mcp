@@ -78,11 +78,13 @@ jobs:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
 
+    - name: Restore NuGet dependencies for CodeQL
+      if: matrix.language == 'csharp'
+      run: dotnet restore AutoCAD_Integration.slnx
+
     - name: Build .NET Solution for CodeQL
       if: matrix.language == 'csharp'
-      run: |
-        dotnet restore AutoCAD_Integration.slnx
-        dotnet build AutoCAD_Integration.slnx -c Release --no-restore
+      run: dotnet build AutoCAD_Integration.slnx -c Release --no-restore
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@v4
