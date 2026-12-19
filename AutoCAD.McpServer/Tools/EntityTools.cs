@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
@@ -320,6 +321,11 @@ public sealed class EntityTools
         if (string.IsNullOrWhiteSpace(operationsJson))
         {
             return CadFormat.Error("'operationsJson' cannot be empty.");
+        }
+
+        if (Encoding.UTF8.GetByteCount(operationsJson) > GatewayProtocol.MaxBodyBytes)
+        {
+            return CadFormat.Error($"'operationsJson' exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).");
         }
 
         JsonDocument doc;

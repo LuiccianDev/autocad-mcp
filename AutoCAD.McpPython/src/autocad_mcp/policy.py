@@ -7,7 +7,12 @@ import math
 import ntpath
 import re
 from typing import Any
-from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, normalize_batch_element
+from autocad_mcp.cad_math import (
+    MAX_GEOMETRY_VERTICES,
+    all_finite,
+    is_valid_symbol_name,
+    normalize_batch_element,
+)
 
 RASTER_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif")
 DWG_VERSIONS = frozenset({
@@ -34,7 +39,6 @@ MAX_PROFILE_SAMPLES = 500
 MAX_TABLE_ROWS = 200
 MAX_TABLE_COLS = 50
 MAX_CROSS_SECTION_SAMPLES = 200
-MAX_GEOMETRY_VERTICES = 10_000
 MAX_JSON_INPUT_BYTES = 16 * 1024 * 1024
 MIN_LISP_TIMEOUT_MS = 250
 DEFAULT_LISP_TIMEOUT_MS = 15_000

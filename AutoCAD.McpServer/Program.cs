@@ -28,6 +28,7 @@ builder.Logging.ClearProviders();
 builder.Services.AddHttpClient<IAutoCADGatewayClient, AutoCADGatewayClient>(client =>
 {
     client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+    client.MaxResponseContentBufferSize = GatewayProtocol.MaxBodyBytes;
 }).ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.HttpClientHandler
 {
     UseProxy = false,

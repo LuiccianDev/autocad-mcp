@@ -33,6 +33,7 @@ internal static class Program
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
+        await InputResponseCapTests.RunAllAsync(Run, RunAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;

@@ -8,6 +8,9 @@ from typing import Any
 # Reserved characters forbidden in AutoCAD layer names, block names, or symbol tables
 FORBIDDEN_SYMBOL_CHARS = set('<>/\\":;?*|,=`')
 
+# Maximum geometry vertices permitted per polyline, polygon, hatch, or surface payload
+MAX_GEOMETRY_VERTICES = 10_000
+
 
 def is_valid_symbol_name(name: str | None) -> bool:
     """Validate whether a layer, block, or symbol name is valid for the AutoCAD database."""
@@ -41,13 +44,25 @@ def parse_points(points_str: str | None, columns: int) -> list[list[float]] | No
     if not points_str or not points_str.strip():
         return None
 
-    rows = [r.strip() for r in points_str.split(";") if r.strip()]
-    if not rows:
-        return None
-
     result: list[list[float]] = []
-    for r in rows:
-        parts = [p.strip() for p in r.split(",")]
+    start = 0
+    length = len(points_str)
+    while start < length:
+        sep = points_str.find(";", start)
+        if sep == -1:
+            segment = points_str[start:].strip()
+            start = length
+        else:
+            segment = points_str[start:sep].strip()
+            start = sep + 1
+
+        if not segment:
+            continue
+
+        if len(result) >= MAX_GEOMETRY_VERTICES:
+            return None
+
+        parts = [p.strip() for p in segment.split(",")]
         if len(parts) != columns:
             return None
         try:
@@ -58,7 +73,7 @@ def parse_points(points_str: str | None, columns: int) -> list[list[float]] | No
         except ValueError:
             return None
 
-    return result
+    return result or None
 
 
 def all_finite(*values: float) -> bool:
@@ -311,6 +326,8 @@ def normalize_batch_element(
             parsed = parse_points(raw_pts, 2)
             pts = [[p[0], p[1]] for p in parsed] if parsed else None
         elif isinstance(raw_pts, list):
+            if len(raw_pts) > MAX_GEOMETRY_VERTICES:
+                return None, f"Polyline element #{index} cannot exceed {MAX_GEOMETRY_VERTICES} vertices."
             extracted: list[list[float]] = []
             for p in raw_pts:
                 if isinstance(p, (list, tuple)) and len(p) in (2, 3) and not any(isinstance(v, bool) for v in p):
