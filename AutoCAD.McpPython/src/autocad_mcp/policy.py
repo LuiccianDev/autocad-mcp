@@ -180,6 +180,31 @@ def is_safe_plot_style_name(plot_style: str | None, *, allow_spaces: bool = Fals
     return ext in (".ctb", ".stb")
 
 
+def is_safe_plot_device_name(plot_device: str | None) -> bool:
+    """Return True when plot_device is a safe local .pc3 or printer name without path, UNC, or wildcard chars."""
+    if not plot_device or not plot_device.strip():
+        return False
+
+    trimmed = plot_device.strip()
+    if len(trimmed) > 255 or trimmed == "." or ".." in trimmed:
+        return False
+
+    for c in trimmed:
+        code = ord(c)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or c in ("~", "?", "\\", "/", ":", '"', "<", ">", "|", "*", ";", ",", "=", "`")
+        ):
+            return False
+
+    stem = trimmed.split(".", 1)[0].strip().upper()
+    if stem in _RESERVED_DEVICE_NAMES:
+        return False
+
+    return True
+
+
 def is_safe_layout_name(layout_name: str | None, *, allow_spaces: bool = False) -> bool:
     """Return True when layout_name is a safe AutoCAD symbol without '~', '?', or CLI space splitting."""
     if not layout_name or not layout_name.strip():
@@ -459,6 +484,7 @@ __all__ = [
     "has_control_chars",
     "is_blocked_sysvar",
     "is_safe_layout_name",
+    "is_safe_plot_device_name",
     "is_safe_plot_style_name",
     "is_valid_entity_handle",
     "is_valid_layer_linetype_name",

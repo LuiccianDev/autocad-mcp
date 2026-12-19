@@ -224,6 +224,45 @@ public static class SecurityPolicy
             string.Equals(ext, ".stb", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Returns true when <paramref name="plotDevice"/> is a safe local plotter configuration (<c>.pc3</c>)
+    /// or local printer name without UNC prefixes, path separators, drive specifiers, traversal, wildcards,
+    /// control characters, or reserved Windows device names.
+    /// </summary>
+    /// <param name="plotDevice">Plotter configuration or local printer name.</param>
+    public static bool IsSafePlotDeviceName(string? plotDevice)
+    {
+        if (string.IsNullOrWhiteSpace(plotDevice))
+        {
+            return false;
+        }
+
+        string trimmed = plotDevice.Trim();
+        if (trimmed.Length > 255 || trimmed == "." || trimmed.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (char c in trimmed)
+        {
+            if (c < 0x20 ||
+                (c >= 0x7F && c <= 0x9F) ||
+                c is '~' or '?' or '\\' or '/' or ':' or '"' or '<' or '>' or '|' or '*' or ';' or ',' or '=' or '`')
+            {
+                return false;
+            }
+        }
+
+        int dotIdx = trimmed.IndexOf('.');
+        string stem = (dotIdx >= 0 ? trimmed[..dotIdx] : trimmed).Trim();
+        if (ReservedDeviceNames.Contains(stem))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     /// <summary>Returns true when <paramref name="layoutName"/> is a valid AutoCAD layout symbol free of prompt tokens.</summary>
     /// <param name="layoutName">Candidate layout name.</param>
     /// <param name="allowSpaces">True when passed via ObjectARX API; false for CLI command scripts.</param>

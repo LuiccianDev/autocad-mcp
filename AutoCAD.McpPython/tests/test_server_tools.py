@@ -777,3 +777,97 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
     # Omitting space when layout_name is supplied infers paper space automatically.
     await insert_raster_image(r"C:\assets\logo.png", 10, 20, layout_name="SHEET 01")
     assert posts[-1][1]["space"] == "paper"
+
+
+@pytest.mark.asyncio
+async def test_plot_device_validation(monkeypatch):
+    from autocad_mcp.policy import is_safe_plot_device_name
+    from autocad_mcp.server import configure_layout_page, configure_layout_sheet
+    import autocad_mcp.server as srv
+
+    for valid in (
+        "DWG To PDF.pc3",
+        "  DWG To PDF.pc3  ",
+        "AutoCAD PDF (General Documentation).pc3",
+        "Microsoft Print to PDF",
+        "HP LaserJet Pro MFP M428fdw",
+        "Brother HL-L2350DW series",
+    ):
+        assert is_safe_plot_device_name(valid) is True, f"Expected valid plot_device: {valid!r}"
+
+    for invalid in (
+        None,
+        "",
+        "   ",
+        "A" * 256,
+        ".",
+        "..",
+        r"..\evil.pc3",
+        "../evil.pc3",
+        r"dir\printer.pc3",
+        "dir/printer.pc3",
+        r"\\attacker\share\evil.pc3",
+        "//attacker/share/evil.pc3",
+        r"\/attacker\share\evil.pc3",
+        r"/\attacker\share\evil.pc3",
+        r"C:\evil\printer.pc3",
+        "C:printer.pc3",
+        "DWG To PDF.pc3:stream",
+        "DWG*.pc3",
+        "DWG?.pc3",
+        "~",
+        "printer;cmd",
+        "CON",
+        "con.pc3",
+        "CON .pc3",
+        "PRN",
+        "AUX",
+        "NUL",
+        "nul.pc3",
+        "COM1",
+        "COM9.pc3",
+        "LPT1",
+        "lpt4.pc3",
+        "DWG\nTo PDF.pc3",
+        "DWG\rTo PDF.pc3",
+        "DWG\tTo PDF.pc3",
+        "DWG\x00To PDF.pc3",
+        "DWG\x7fTo PDF.pc3",
+        "DWG\x85To PDF.pc3",
+    ):
+        assert is_safe_plot_device_name(invalid) is False, f"Expected invalid plot_device: {invalid!r}"
+
+    posts = []
+
+    async def mock_post(endpoint: str, data: dict, timeout: float | None = None):
+        posts.append((endpoint, data))
+        return json.dumps({"status": "success", "ok": True})
+
+    monkeypatch.setattr(srv.gateway, "post_json", mock_post)
+
+    await configure_layout_page("SHEET-01", plot_device="AutoCAD PDF (General Documentation).pc3")
+    assert posts[-1][0] == "plotting/page-setup"
+    assert posts[-1][1]["plot_device"] == "AutoCAD PDF (General Documentation).pc3"
+
+    await configure_layout_sheet("SHEET-01", plot_device="Microsoft Print to PDF")
+    assert posts[-1][0] == "plotting/page-setup"
+    assert posts[-1][1]["plot_device"] == "Microsoft Print to PDF"
+
+    post_count = len(posts)
+    for bad_device in (
+        r"\\attacker\share\evil.pc3",
+        r"C:\evil\printer.pc3",
+        r"..\evil.pc3",
+        "NUL.pc3",
+        "DWG*.pc3",
+        "DWG\nTo PDF.pc3",
+    ):
+        res_page = json.loads(await configure_layout_page("SHEET-01", plot_device=bad_device))
+        assert res_page["status"] == "error", f"configure_layout_page should reject {bad_device!r}"
+        assert res_page["ok"] is False
+        res_sheet = json.loads(await configure_layout_sheet("SHEET-01", plot_device=bad_device))
+        assert res_sheet["status"] == "error", f"configure_layout_sheet should reject {bad_device!r}"
+        assert res_sheet["ok"] is False
+
+    assert len(posts) == post_count
+

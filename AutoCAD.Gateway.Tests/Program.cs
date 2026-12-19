@@ -28,6 +28,7 @@ internal static class Program
         Run("CommandLineState classifies idle, active prompt, dialog bit, and timeout", TestCommandLineState);
         Run("LispSyntax and GatewayProtocol validate delimiters, NUL bytes, timeouts, and error status mapping", TestLispSyntaxAndProtocol);
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
+        Run("SecurityPolicy and PlottingPolicy validate plot_device names and allowlist installed plotters", TestPlotDeviceValidationAndAllowlist);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
@@ -428,6 +429,106 @@ internal static class Program
         AssertEqual(500, SecurityPolicy.MaxProfileSamples, "Profile sample cap enforced at 500");
         AssertEqual(200, SecurityPolicy.MaxCrossSectionSamples, "Cross-section sample cap enforced at 200");
         AssertEqual(8 * 1024 * 1024, SecurityPolicy.MaxScreenshotInlineBytes, "Inline screenshot cap enforced at 8 MiB");
+    }
+
+    private static void TestPlotDeviceValidationAndAllowlist()
+    {
+        foreach (string valid in new[]
+        {
+            "DWG To PDF.pc3",
+            "  DWG To PDF.pc3  ",
+            "AutoCAD PDF (General Documentation).pc3",
+            "Microsoft Print to PDF",
+            "HP LaserJet Pro MFP M428fdw",
+            "Brother HL-L2350DW series",
+        })
+        {
+            AssertTrue(SecurityPolicy.IsSafePlotDeviceName(valid), $"Valid plot device accepted: {valid}");
+        }
+
+        foreach (string? invalid in new string?[]
+        {
+            null,
+            "",
+            "   ",
+            new string('A', 256),
+            ".",
+            "..",
+            @"..\evil.pc3",
+            "../evil.pc3",
+            @"dir\printer.pc3",
+            "dir/printer.pc3",
+            @"\\attacker\share\evil.pc3",
+            "//attacker/share/evil.pc3",
+            @"\/attacker\share\evil.pc3",
+            @"/\attacker\share\evil.pc3",
+            @"C:\evil\printer.pc3",
+            "C:printer.pc3",
+            "DWG To PDF.pc3:stream",
+            "DWG*.pc3",
+            "DWG?.pc3",
+            "~",
+            "printer;cmd",
+            "CON",
+            "con.pc3",
+            "CON .pc3",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.pc3",
+            "COM1",
+            "COM9.pc3",
+            "LPT1",
+            "lpt4.pc3",
+            "DWG\nTo PDF.pc3",
+            "DWG\rTo PDF.pc3",
+            "DWG\tTo PDF.pc3",
+            "DWG\0To PDF.pc3",
+            "DWG\x7fTo PDF.pc3",
+            "DWG\x85To PDF.pc3",
+        })
+        {
+            AssertTrue(!SecurityPolicy.IsSafePlotDeviceName(invalid), $"Unsafe plot device rejected: {invalid ?? "<null>"}");
+        }
+
+        string?[] installed =
+        [
+            "None",
+            "DWG To PDF.pc3",
+            "AutoCAD PDF (General Documentation).pc3",
+            "Microsoft Print to PDF",
+            @"\\printserver\shared-plotter",
+        ];
+
+        AssertTrue(
+            PlottingPolicy.TryResolveInstalledPlotDevice("dwg to pdf.pc3", installed, out string matchedPdf, out string? pdfWarn),
+            "Case-insensitive installed .pc3 matches");
+        AssertEqual("DWG To PDF.pc3", matchedPdf, "Canonical installed .pc3 returned");
+        AssertTrue(pdfWarn is null, "Matched .pc3 produces no warning");
+
+        AssertTrue(
+            PlottingPolicy.TryResolveInstalledPlotDevice("microsoft print to pdf", installed, out string matchedLocal, out string? localWarn),
+            "Installed local printer without .pc3 matches");
+        AssertEqual("Microsoft Print to PDF", matchedLocal, "Canonical local printer returned");
+        AssertTrue(localWarn is null, "Matched local printer produces no warning");
+
+        AssertTrue(
+            !PlottingPolicy.TryResolveInstalledPlotDevice(@"\\printserver\shared-plotter", installed, out string uncFallback, out string? uncWarn),
+            "UNC printer listed by Windows is still rejected");
+        AssertEqual(PlottingPolicy.DefaultPlotDevice, uncFallback, "UNC printer falls back to DWG To PDF.pc3");
+        AssertTrue(!string.IsNullOrWhiteSpace(uncWarn), "UNC fallback emits warning");
+
+        AssertTrue(
+            !PlottingPolicy.TryResolveInstalledPlotDevice("Missing Plotter.pc3", installed, out string missingFallback, out string? missingWarn),
+            "Uninstalled safe plotter falls back");
+        AssertEqual(PlottingPolicy.DefaultPlotDevice, missingFallback, "Uninstalled plotter falls back to DWG To PDF.pc3");
+        AssertTrue(!string.IsNullOrWhiteSpace(missingWarn), "Uninstalled plotter fallback emits warning");
+
+        AssertTrue(
+            !PlottingPolicy.TryResolveInstalledPlotDevice("None", installed, out string noneFallback, out string? noneWarn),
+            "'None' falls back to default PDF plotter");
+        AssertEqual(PlottingPolicy.DefaultPlotDevice, noneFallback, "'None' falls back to DWG To PDF.pc3");
+        AssertTrue(!string.IsNullOrWhiteSpace(noneWarn), "'None' fallback emits warning");
     }
 
     private static void TestGatewayToolCatalog()
