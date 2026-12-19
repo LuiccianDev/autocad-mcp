@@ -128,6 +128,13 @@ public static class SecurityPolicy
         "LOGFILENAME",
         "LOGFILEMODE",
         "SAVEFILEPATH",
+        "ACADLSPASDOC",
+        "LISPINIT",
+        "FILEDIA",
+        "CMDDIA",
+        "SCRIPTCALL",
+        "EXPERT",
+        "QAFLAGS",
     ];
 
     private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)

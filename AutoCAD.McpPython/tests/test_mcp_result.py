@@ -84,7 +84,7 @@ def test_annotation_policy_parity_and_dynamic_compound() -> None:
     assert meas_ann.destructiveHint is True
 
     plot_ann = resolve_compound_annotations("plotting", catalog)
-    assert plot_ann.destructiveHint is False
+    assert plot_ann.destructiveHint is True
     assert plot_ann.openWorldHint is True
 
 
@@ -107,7 +107,7 @@ async def test_mcp_result_is_error_image_content_and_real_gateway_schemas(
     assert compound_by_name["autocad_context"].annotations.readOnlyHint is True
     assert compound_by_name["autocad_execution"].annotations.destructiveHint is True
     assert compound_by_name["autocad_measurement"].annotations.destructiveHint is True
-    assert compound_by_name["autocad_plotting"].annotations.destructiveHint is False
+    assert compound_by_name["autocad_plotting"].annotations.destructiveHint is True
 
     bad_call = await compound.call_tool("autocad_context", {"action": "nonexistent_tool"})
     assert isinstance(bad_call, CallToolResult)

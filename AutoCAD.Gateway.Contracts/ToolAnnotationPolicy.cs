@@ -70,6 +70,12 @@ public static class ToolAnnotationPolicy
         "execute_batch_commands",
         "evaluate_lisp",
         "load_lisp_file",
+        "allow_edit_document",
+        "export_pdf",
+        "set_system_variable",
+        "configure_drawing_units",
+        "define_block",
+        "transform_entities",
     };
 
     private static readonly HashSet<string> OpenWorldTools = new(StringComparer.Ordinal)
@@ -94,13 +100,10 @@ public static class ToolAnnotationPolicy
         "set_current_layer",
         "set_block_attributes",
         "activate_document",
-        "allow_edit_document",
         "cancel_command",
-        "set_system_variable",
         "configure_layout_page",
         "zoom_extents",
         "regen_all",
-        "configure_drawing_units",
     };
 
     /// <summary>Returns all canonical tool names explicitly classified across policy sets.</summary>

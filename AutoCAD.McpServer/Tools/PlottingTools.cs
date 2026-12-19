@@ -275,7 +275,9 @@ public sealed class PlottingTools
         string? paperSize = null,
         string? orientation = null,
         long? expectedRevision = null,
-        string? document = null)
+        string? document = null,
+        bool overwrite = false,
+        bool createDirectories = false)
     {
         if (!PlottingPolicy.TryValidatePaperLayoutName(layoutName, out string cleanLayout, out string? layoutErr))
         {
@@ -319,6 +321,8 @@ public sealed class PlottingTools
             plot_style = plotStyle.Trim(),
             paper_size = cleanPaper,
             orientation = cleanOrientation,
+            overwrite,
+            create_directories = createDirectories,
             expected_revision = expectedRevision,
             document,
         });

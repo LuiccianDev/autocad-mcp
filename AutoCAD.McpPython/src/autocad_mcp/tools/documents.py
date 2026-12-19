@@ -64,6 +64,7 @@ async def close_document(
     save: bool = False,
     discard_changes: bool = False,
     save_as: str | None = None,
+    overwrite: bool = False,
 ) -> str:
     """Close an open drawing with explicit save=True, save_as=.dwg path, or discard_changes=True confirmation."""
     norm_save_as: str | None = None
@@ -78,6 +79,7 @@ async def close_document(
             "save": bool(save),
             "discard_changes": bool(discard_changes),
             "save_as": norm_save_as,
+            "overwrite": bool(overwrite),
         },
     )
 

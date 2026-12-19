@@ -68,6 +68,8 @@ public static class PlottingService
 
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+        bool overwrite = DatabaseHelpers.GetBoolOpt(root, "overwrite") ?? false;
+        bool createDirectories = DatabaseHelpers.GetBoolOpt(root, "create_directories") ?? false;
 
         PlotExecutionInfo plotInfo = await MainThread.InCommandContextAsync(() =>
         {
@@ -144,10 +146,28 @@ public static class PlottingService
             piv.Validate(pi);
 
             // Mutate disk only after all document, layout, and PlotInfo validations have passed.
+            if (File.Exists(normPdf) && !overwrite)
+            {
+                throw new AcadGatewayException(
+                    "already_exists",
+                    $"PDF file '{normPdf}' already exists. Pass overwrite=true to replace it.");
+            }
+
             string? parentDir = Path.GetDirectoryName(normPdf);
             if (!string.IsNullOrEmpty(parentDir))
             {
-                Directory.CreateDirectory(parentDir);
+                if (!Directory.Exists(parentDir))
+                {
+                    if (!createDirectories)
+                    {
+                        throw new AcadGatewayException(
+                            "not_found",
+                            $"Target directory '{parentDir}' does not exist. Pass create_directories=true to create it.");
+                    }
+
+                    Directory.CreateDirectory(parentDir);
+                }
+
                 DatabaseHelpers.EnsureNoReparsePoints(normPdf);
             }
 
