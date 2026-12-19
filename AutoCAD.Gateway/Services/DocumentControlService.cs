@@ -513,10 +513,17 @@ public static class DocumentControlService
         throw new AcadGatewayException("bad_argument", $"Invalid value type for system variable '{name}'.");
     }
 
+    private sealed record SavePreflight(
+        string SessionId,
+        string PrevDocName,
+        string TargetPath,
+        bool IsInPlace,
+        bool EditGuardBlocked);
+
     /// <summary>
     /// Saves the active or target drawing in place or to a validated local <c>.dwg</c> path via <c>Database.SaveAs</c>.
     /// </summary>
-    public static Task<string> SaveDrawingAsync(string body)
+    public static async Task<string> SaveDrawingAsync(string body)
     {
         JsonElement root = string.IsNullOrWhiteSpace(body) ? default : DatabaseHelpers.ParseJsonObject(body);
         string? rawFilePath = root.ValueKind == JsonValueKind.Object
@@ -548,7 +555,8 @@ public static class DocumentControlService
 
         DwgVersion dwgVersion = MapDwgVersion(canonicalVersion);
 
-        return Acad.RunOnDocumentAsync((doc, session) =>
+        // Phase 1 (UI thread): validate document state, revision, Edit Guard, read-only, and open-document conflicts.
+        SavePreflight preflight = await Acad.RunOnDocumentAsync((doc, session) =>
         {
             Acad.EnsureQuiescent(doc);
             Acad.CheckRevision(session, expectedRevision);
@@ -592,71 +600,109 @@ public static class DocumentControlService
                 }
             }
 
-            bool existed = File.Exists(targetPath);
-            if (!isInPlace && existed && !overwrite)
-            {
-                throw new AcadGatewayException(
-                    "already_exists",
-                    $"File '{targetPath}' already exists. Pass overwrite=true to replace it.");
-            }
+            return new SavePreflight(
+                session.Id,
+                prevDocName,
+                targetPath,
+                isInPlace,
+                DocumentSessionManager.EditGuardEnabled && !session.IsManaged);
+        }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName).ConfigureAwait(false);
 
-            if (existed && overwrite && DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
-            {
-                throw new AcadGatewayException(
-                    "edit_guard",
-                    $"Overwriting '{targetPath}' from an unmanaged drawing requires allow_edit_document.");
-            }
+        // Phase 2 (background thread): run synchronous filesystem probes and deferred directory creation off the UI thread.
+        SaveTargetProbeResult probe = await Task.Run(() => GatewayIoHelpers.PrepareSaveTarget(
+            preflight.TargetPath,
+            preflight.IsInPlace,
+            overwrite,
+            preflight.EditGuardBlocked,
+            createDirectories,
+            DatabaseHelpers.EnsureNoReparsePoints)).ConfigureAwait(false);
 
-            // Defer directory creation until every document, Edit Guard, revision, and overwrite check succeeds.
-            string? parent = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
+        if (!probe.Succeeded)
+        {
+            throw new AcadGatewayException(probe.ErrorCode!, probe.ErrorMessage!);
+        }
+
+        // Phase 3 (UI thread): re-verify quiescence, revision, and guards, then execute Database.SaveAs.
+        (string savedDocName, long savedRevision) = await Acad.RunOnDocumentAsync((doc, session) =>
+        {
+            Acad.EnsureQuiescent(doc);
+            Acad.CheckRevision(session, expectedRevision);
+
+            if (preflight.IsInPlace)
             {
-                if (!createDirectories)
+                if (DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
                 {
                     throw new AcadGatewayException(
-                        "not_found",
-                        $"Target directory '{parent}' does not exist. Pass create_directories=true to create it.");
+                        "edit_guard",
+                        $"Drawing '{preflight.PrevDocName}' is protected by Edit Guard. Call allow_edit_document or save to a new 'file_path'.");
                 }
 
-                Directory.CreateDirectory(parent);
-                DatabaseHelpers.EnsureNoReparsePoints(targetPath);
+                if (doc.IsReadOnly)
+                {
+                    throw new AcadGatewayException(
+                        "read_only",
+                        $"Drawing '{preflight.PrevDocName}' is open read-only. Provide a new 'file_path' to save a copy.");
+                }
+            }
+            else
+            {
+                Document? conflict = DocumentSessionManager.FindOpenDocument(preflight.TargetPath);
+                if (conflict is not null && !ReferenceEquals(conflict, doc))
+                {
+                    throw new AcadGatewayException(
+                        "busy",
+                        $"Target path '{preflight.TargetPath}' is already open in another AutoCAD document window.");
+                }
+
+                if (probe.Existed && overwrite && DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
+                {
+                    throw new AcadGatewayException(
+                        "edit_guard",
+                        $"Overwriting '{preflight.TargetPath}' from an unmanaged drawing requires allow_edit_document.");
+                }
             }
 
             using DocumentLock docLock = doc.LockDocument();
             try
             {
-                doc.Database.SaveAs(targetPath, isInPlace || bakAndRename, dwgVersion, doc.Database.SecurityParameters);
+                doc.Database.SaveAs(preflight.TargetPath, preflight.IsInPlace || bakAndRename, dwgVersion, doc.Database.SecurityParameters);
             }
             catch (Autodesk.AutoCAD.Runtime.Exception ex)
             {
-                throw new AcadGatewayException("autocad_error", $"Failed to save drawing to '{targetPath}': {ex.Message} ({ex.ErrorStatus})");
+                throw new AcadGatewayException("autocad_error", $"Failed to save drawing to '{preflight.TargetPath}': {ex.Message} ({ex.ErrorStatus})");
             }
             catch (IOException ex)
             {
-                throw new AcadGatewayException("invalid_path", $"I/O error saving '{targetPath}': {ex.Message}");
+                throw new AcadGatewayException("invalid_path", $"I/O error saving '{preflight.TargetPath}': {ex.Message}");
             }
             catch (UnauthorizedAccessException ex)
             {
-                throw new AcadGatewayException("invalid_path", $"Access denied saving '{targetPath}': {ex.Message}");
+                throw new AcadGatewayException("invalid_path", $"Access denied saving '{preflight.TargetPath}': {ex.Message}");
             }
 
             DocumentSessionManager.ObserveActiveDocument(AcApp.DocumentManager.MdiActiveDocument?.Name);
-            long sizeBytes = File.Exists(targetPath) ? new FileInfo(targetPath).Length : 0L;
+            return (doc.Name, session.Revision);
+        }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName ?? preflight.SessionId).ConfigureAwait(false);
+
+        // Phase 4 (background thread): inspect final file size and serialize JSON payload off the UI thread.
+        return await Task.Run(() =>
+        {
+            long sizeBytes = File.Exists(preflight.TargetPath) ? new FileInfo(preflight.TargetPath).Length : 0L;
 
             return JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
-                file_path = targetPath,
-                previous_document = prevDocName,
-                document = doc.Name,
-                in_place = isInPlace,
-                overwritten = existed,
+                file_path = preflight.TargetPath,
+                previous_document = preflight.PrevDocName,
+                document = savedDocName,
+                in_place = preflight.IsInPlace,
+                overwritten = probe.Existed,
                 dwg_version = canonicalVersion,
                 file_size_bytes = sizeBytes,
-                revision = session.Revision,
+                revision = savedRevision,
             }, GatewayProtocol.WireJsonOptions);
-        }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName);
+        }).ConfigureAwait(false);
     }
 
     private static DwgVersion MapDwgVersion(string canonicalVersion) => canonicalVersion switch
@@ -690,7 +736,6 @@ public static class DocumentControlService
             Acad.EnsureActiveDocument(doc, documentName, "regen_all");
 
             doc.Editor.Command("_.REGENALL");
-            doc.Editor.Regen();
             DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
 
             return JsonSerializer.Serialize(new
