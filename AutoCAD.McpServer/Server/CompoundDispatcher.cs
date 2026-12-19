@@ -111,14 +111,38 @@ internal sealed class CompoundDispatcher
             return resolveError!;
         }
 
-        if (!TryBindMethodArguments(targetTool!, suppliedParams, cancellationToken, out object?[]? args, out string? bindError))
+        return await InvokeActionAsync(
+            targetTool!,
+            suppliedParams,
+            _toolResolver,
+            cancellationToken,
+            includeCompoundHelpHint: true).ConfigureAwait(false);
+    }
+
+    internal static async Task<string> InvokeActionAsync(
+        ToolActionDescriptor targetTool,
+        IEnumerable<KeyValuePair<string, JsonElement>>? suppliedParams,
+        Func<Type, object> toolResolver,
+        CancellationToken cancellationToken = default,
+        bool includeCompoundHelpHint = true)
+    {
+        ArgumentNullException.ThrowIfNull(targetTool);
+        ArgumentNullException.ThrowIfNull(toolResolver);
+
+        if (!TryBindMethodArguments(
+                targetTool,
+                suppliedParams,
+                cancellationToken,
+                out object?[]? args,
+                out string? bindError,
+                includeCompoundHelpHint))
         {
             return CadFormat.Error(bindError!);
         }
 
-        object instance = _toolResolver(targetTool!.DeclaringType);
         try
         {
+            object instance = toolResolver(targetTool.DeclaringType);
             object? rawResult = targetTool.Method.Invoke(instance, args);
             return rawResult switch
             {
@@ -272,12 +296,13 @@ internal sealed class CompoundDispatcher
         return false;
     }
 
-    private static bool TryBindMethodArguments(
+    internal static bool TryBindMethodArguments(
         ToolActionDescriptor action,
-        Dictionary<string, JsonElement> suppliedParams,
+        IEnumerable<KeyValuePair<string, JsonElement>>? suppliedParams,
         CancellationToken cancellationToken,
         out object?[]? args,
-        out string? error)
+        out string? error,
+        bool includeCompoundHelpHint = true)
     {
         args = null;
         error = null;
@@ -285,26 +310,31 @@ internal sealed class CompoundDispatcher
         var boundByPosition = new JsonElement?[action.Parameters.Count];
         var unexpectedKeys = new List<string>();
 
-        foreach (KeyValuePair<string, JsonElement> kv in suppliedParams)
+        if (suppliedParams is not null)
         {
-            if (!action.ParametersByAcceptedName.TryGetValue(kv.Key, out ToolParameterDescriptor? paramDesc))
+            foreach (KeyValuePair<string, JsonElement> kv in suppliedParams)
             {
-                unexpectedKeys.Add(kv.Key);
-                continue;
-            }
+                if (!action.ParametersByAcceptedName.TryGetValue(kv.Key, out ToolParameterDescriptor? paramDesc))
+                {
+                    unexpectedKeys.Add(kv.Key);
+                    continue;
+                }
 
-            if (boundByPosition[paramDesc.Position].HasValue)
-            {
-                error = $"Duplicate parameter binding for '{paramDesc.CanonicalName}' on '{action.Name}'.";
-                return false;
-            }
+                if (boundByPosition[paramDesc.Position].HasValue)
+                {
+                    error = $"Duplicate parameter binding for '{paramDesc.CanonicalName}' on '{action.Name}'.";
+                    return false;
+                }
 
-            boundByPosition[paramDesc.Position] = kv.Value;
+                boundByPosition[paramDesc.Position] = kv.Value;
+            }
         }
 
         if (unexpectedKeys.Count > 0)
         {
-            error = $"Unexpected parameter(s) for '{action.Name}': {string.Join(", ", unexpectedKeys)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} to inspect valid parameters.";
+            error = includeCompoundHelpHint
+                ? $"Unexpected parameter(s) for '{action.Name}': {string.Join(", ", unexpectedKeys)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} to inspect valid parameters."
+                : $"Unexpected parameter(s) for '{action.Name}': {string.Join(", ", unexpectedKeys)}.";
             return false;
         }
 
@@ -343,7 +373,9 @@ internal sealed class CompoundDispatcher
 
         if (missingRequired.Count > 0)
         {
-            error = $"Missing required parameter(s) for '{action.Name}': {string.Join(", ", missingRequired)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} for schema.";
+            error = includeCompoundHelpHint
+                ? $"Missing required parameter(s) for '{action.Name}': {string.Join(", ", missingRequired)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} for schema."
+                : $"Missing required parameter(s) for '{action.Name}': {string.Join(", ", missingRequired)}.";
             return false;
         }
 

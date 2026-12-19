@@ -49,6 +49,7 @@ internal static class ToolModeTests
         run("CompoundDispatcher.BuildHelp returns overview, targeted schemas, alias resolution, and cross-domain hints", TestCompoundHelp);
         await runAsync("CompoundDispatcher.DispatchAsync validates inputs and dispatches sync, async, alias, and native JSON payloads", TestCompoundDispatchAsync);
         run("McpToolRegistrationExtensions registers 90, 28, and 10 tools by mode with valid compound schemas", TestMcpRegistrationModes);
+        await runAsync("CatalogDirectMcpServerTool exposes canonical schemas and binds direct calls with legacy aliases", TestCatalogDirectAdapterAsync);
         await runAsync("Thermos regressions: structured anyOf schemas, cross-domain aliases, async errors, DI scoping, and batch validation", TestThermosRegressionsAsync);
         await runAsync("Out-of-process STDIO MCP server respects AUTOCAD_MCP_TOOL_MODE and AUTOCAD_MCP_OUTPUT_FORMAT", TestStdioEndToEndAsync);
     }
@@ -358,6 +359,194 @@ internal static class ToolModeTests
         }
     }
 
+    private static async Task TestCatalogDirectAdapterAsync()
+    {
+        static Dictionary<string, JsonElement> ParseArgs(string jsonObject)
+        {
+            using var d = JsonDocument.Parse(jsonObject);
+            var dict = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (JsonProperty prop in d.RootElement.EnumerateObject())
+            {
+                dict[prop.Name] = prop.Value.Clone();
+            }
+
+            return dict;
+        }
+
+        static HashSet<string> GetAnyOfTypes(JsonElement propSchema) =>
+            propSchema.GetProperty("anyOf")
+                .EnumerateArray()
+                .Select(e => e.GetProperty("type").GetString()!)
+                .ToHashSet(StringComparer.Ordinal);
+
+        var mockGateway = new RecordingGatewayClient();
+        var services = new ServiceCollection();
+        services.AddSingleton<IAutoCADGatewayClient>(mockGateway);
+        services.AddMcpServer().WithConfiguredAutoCADTools(ToolMode.Granular, OutputFormat.Compact);
+        using var provider = services.BuildServiceProvider();
+        var granularTools = provider.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!
+            .ToDictionary(t => t.ProtocolTool.Name, StringComparer.Ordinal);
+
+        AssertEqual(90, granularTools.Count, "granular adapter registers all 90 tools");
+
+        foreach (var (toolName, tool) in granularTools)
+        {
+            JsonElement props = tool.ProtocolTool.InputSchema.GetProperty("properties");
+            foreach (JsonProperty prop in props.EnumerateObject())
+            {
+                AssertTrue(
+                    !prop.Name.Any(char.IsUpper),
+                    $"direct tool '{toolName}' property '{prop.Name}' must be canonical snake_case");
+            }
+        }
+
+        JsonElement drawBatchProps = granularTools["draw_batch_geometry"].ProtocolTool.InputSchema.GetProperty("properties");
+        AssertTrue(drawBatchProps.TryGetProperty("elements", out JsonElement elementsProp), "draw_batch_geometry exposes 'elements'");
+        AssertTrue(drawBatchProps.TryGetProperty("default_layer", out _), "draw_batch_geometry exposes 'default_layer'");
+        AssertTrue(!drawBatchProps.TryGetProperty("elementsJson", out _), "draw_batch_geometry hides legacy 'elementsJson'");
+        AssertTrue(GetAnyOfTypes(elementsProp).SetEquals(["array", "string"]), "draw_batch_geometry.elements advertises array | string");
+
+        JsonElement nativeBatchProps = granularTools["execute_native_batch"].ProtocolTool.InputSchema.GetProperty("properties");
+        AssertTrue(nativeBatchProps.TryGetProperty("operations", out JsonElement opsProp), "execute_native_batch exposes 'operations'");
+        AssertTrue(nativeBatchProps.TryGetProperty("default_layer", out _), "execute_native_batch exposes 'default_layer'");
+        AssertTrue(nativeBatchProps.TryGetProperty("rollback_on_error", out _), "execute_native_batch exposes 'rollback_on_error'");
+        AssertTrue(nativeBatchProps.TryGetProperty("expected_revision", out _), "execute_native_batch exposes 'expected_revision'");
+        AssertTrue(GetAnyOfTypes(opsProp).SetEquals(["array", "string"]), "execute_native_batch.operations advertises array | string");
+
+        JsonElement batchCmdsProps = granularTools["execute_batch_commands"].ProtocolTool.InputSchema.GetProperty("properties");
+        AssertTrue(batchCmdsProps.TryGetProperty("commands", out JsonElement cmdsProp), "execute_batch_commands exposes 'commands'");
+        AssertTrue(GetAnyOfTypes(cmdsProp).SetEquals(["array", "string"]), "execute_batch_commands.commands advertises array | string");
+
+        JsonElement createLayerLw = granularTools["create_layer"].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(GetAnyOfTypes(createLayerLw).SetEquals(["string", "number", "boolean", "null"]), "create_layer.lineweight advertises scalar anyOf + null");
+
+        JsonElement setLayerLw = granularTools["set_layer_state"].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(GetAnyOfTypes(setLayerLw).SetEquals(["string", "number", "boolean", "null"]), "set_layer_state.lineweight advertises scalar anyOf + null");
+
+        JsonElement setSysVarVal = granularTools["set_system_variable"].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("value");
+        AssertTrue(GetAnyOfTypes(setSysVarVal).SetEquals(["string", "number", "boolean"]), "set_system_variable.value advertises scalar anyOf");
+
+        await using ModelContextProtocol.Server.McpServer dummyServer = ModelContextProtocol.Server.McpServer.Create(
+            new StreamServerTransport(Stream.Null, Stream.Null),
+            new McpServerOptions());
+
+        RequestContext<CallToolRequestParams> MakeRequest(
+            IServiceProvider sp,
+            string toolName,
+            string? argsJson = null)
+        {
+            var reqParams = new CallToolRequestParams
+            {
+                Name = toolName,
+                Arguments = argsJson is null ? null : ParseArgs(argsJson),
+            };
+            var rpcReq = new JsonRpcRequest
+            {
+                Method = "tools/call",
+                Id = new RequestId(1),
+            };
+            return new RequestContext<CallToolRequestParams>(dummyServer, rpcReq, reqParams)
+            {
+                Services = sp,
+            };
+        }
+
+        // Canonical snake_case + native JSON arrays on the 3 batch tools
+        mockGateway.Calls.Clear();
+        CallToolResult drawArrRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elements\":[{\"type\":\"line\",\"x1\":0,\"y1\":0,\"x2\":10,\"y2\":0}],\"default_layer\":\"WALLS\"}"));
+        AssertEqual(false, drawArrRes.IsError, "direct draw_batch_geometry with native array succeeds");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "direct draw_batch_geometry posts to batch");
+
+        mockGateway.Calls.Clear();
+        CallToolResult drawStrRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elements\":\"[{\\\"type\\\":\\\"line\\\",\\\"x1\\\":0,\\\"y1\\\":0,\\\"x2\\\":5,\\\"y2\\\":0}]\",\"default_layer\":\"WALLS\"}"));
+        AssertEqual(false, drawStrRes.IsError, "direct draw_batch_geometry with JSON string succeeds");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "direct draw_batch_geometry string posts to batch");
+
+        mockGateway.Calls.Clear();
+        CallToolResult nativeArrRes = await granularTools["execute_native_batch"].InvokeAsync(
+            MakeRequest(provider, "execute_native_batch", "{\"operations\":[{\"op\":\"create\",\"type\":\"circle\",\"center\":[0,0,0],\"radius\":2.5}],\"default_layer\":\"0\",\"rollback_on_error\":true}"));
+        AssertEqual(false, nativeArrRes.IsError, "direct execute_native_batch with native array succeeds");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "direct execute_native_batch posts to batch");
+
+        mockGateway.Calls.Clear();
+        CallToolResult nativeStrRes = await granularTools["execute_native_batch"].InvokeAsync(
+            MakeRequest(provider, "execute_native_batch", "{\"operations\":\"[{\\\"op\\\":\\\"create\\\",\\\"type\\\":\\\"circle\\\",\\\"center\\\":[0,0,0],\\\"radius\\\":2.5}]\"}"));
+        AssertEqual(false, nativeStrRes.IsError, "direct execute_native_batch with JSON string succeeds");
+
+        mockGateway.Calls.Clear();
+        CallToolResult cmdsArrRes = await granularTools["execute_batch_commands"].InvokeAsync(
+            MakeRequest(provider, "execute_batch_commands", "{\"commands\":[\"_.REGEN\",\"_.ZOOM\\nE\"]}"));
+        AssertEqual(false, cmdsArrRes.IsError, "direct execute_batch_commands with native array succeeds");
+        AssertEqual("POST:execute", mockGateway.Calls[^1].Route, "direct execute_batch_commands posts to execute");
+
+        mockGateway.Calls.Clear();
+        CallToolResult cmdsStrRes = await granularTools["execute_batch_commands"].InvokeAsync(
+            MakeRequest(provider, "execute_batch_commands", "{\"commands\":\"[\\\"_.REGEN\\\"]\"}"));
+        AssertEqual(false, cmdsStrRes.IsError, "direct execute_batch_commands with JSON string succeeds");
+
+        // AcceptScalarAsString on create_layer, set_layer_state, and set_system_variable
+        mockGateway.Calls.Clear();
+        CallToolResult lwRes = await granularTools["create_layer"].InvokeAsync(
+            MakeRequest(provider, "create_layer", "{\"name\":\"WALLS\",\"color_aci\":3,\"lineweight\":0.35}"));
+        AssertEqual(false, lwRes.IsError, "direct create_layer accepts numeric lineweight");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"lineweight\":\"0.35\"", StringComparison.Ordinal), "direct create_layer serializes numeric lineweight");
+
+        mockGateway.Calls.Clear();
+        CallToolResult sysVarRes = await granularTools["set_system_variable"].InvokeAsync(
+            MakeRequest(provider, "set_system_variable", "{\"name\":\"DIMSCALE\",\"value\":1.5}"));
+        AssertEqual(false, sysVarRes.IsError, "direct set_system_variable accepts numeric value");
+        AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "direct set_system_variable posts to sysvar");
+
+        // Legacy camelCase and *Json alias acceptance during migration
+        mockGateway.Calls.Clear();
+        CallToolResult legacyRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elementsJson\":[{\"type\":\"line\",\"x1\":0,\"y1\":0,\"x2\":4,\"y2\":0}],\"defaultLayer\":\"LEGACY\"}"));
+        AssertEqual(false, legacyRes.IsError, "direct draw_batch_geometry accepts legacy elementsJson and defaultLayer");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "legacy alias call posts to batch");
+
+        // Duplicate binding rejection, missing required, unexpected keys -> IsError = true
+        CallToolResult dupRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elements\":[],\"elementsJson\":\"[]\"}"));
+        AssertEqual(true, dupRes.IsError, "direct call rejects duplicate canonical + legacy parameter binding with IsError=true");
+
+        CallToolResult missingRes = await granularTools["create_layer"].InvokeAsync(
+            MakeRequest(provider, "create_layer", "{}"));
+        AssertEqual(true, missingRes.IsError, "direct call rejects missing required parameter with IsError=true");
+
+        CallToolResult unexpectedRes = await granularTools["create_layer"].InvokeAsync(
+            MakeRequest(provider, "create_layer", "{\"name\":\"WALLS\",\"bogus\":1}"));
+        AssertEqual(true, unexpectedRes.IsError, "direct call rejects unexpected parameter with IsError=true");
+
+        // Exception & cancellation handling in direct adapter
+        var faultyServices = new ServiceCollection();
+        faultyServices.AddMcpServer().WithConfiguredAutoCADTools(ToolMode.Granular, OutputFormat.Compact, [typeof(FaultyFakeTools)]);
+        using var faultyProvider = faultyServices.BuildServiceProvider();
+        var faultyTools = faultyProvider.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!
+            .ToDictionary(t => t.ProtocolTool.Name, StringComparer.Ordinal);
+
+        CallToolResult bombRes = await faultyTools["async_bomb"].InvokeAsync(MakeRequest(faultyProvider, "async_bomb"));
+        AssertEqual(true, bombRes.IsError, "direct adapter converts async tool exception to IsError=true");
+
+        CallToolResult unreqCancelRes = await faultyTools["unrequested_cancel"].InvokeAsync(MakeRequest(faultyProvider, "unrequested_cancel"));
+        AssertEqual(true, unreqCancelRes.IsError, "direct adapter converts unrequested OperationCanceledException to IsError=true");
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+        bool propagatedCancel = false;
+        try
+        {
+            await faultyTools["honor_caller_cancel"].InvokeAsync(MakeRequest(faultyProvider, "honor_caller_cancel"), canceledCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            propagatedCancel = true;
+        }
+
+        AssertTrue(propagatedCancel, "direct adapter propagates caller-requested OperationCanceledException");
+    }
+
     private static async Task TestStdioEndToEndAsync()
     {
         string serverDll = ResolveMcpServerDllPath();
@@ -473,6 +662,69 @@ internal static class ToolModeTests
                         var ctxTool = tools.First(t => t.GetProperty("name").GetString() == "autocad_context");
                         AssertTrue(ctxTool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), "STDIO tools/list exposes readOnlyHint=true for autocad_context");
                     }
+                }
+
+                if (modeValue is "core" or "granular")
+                {
+                    var byName = tools.ToDictionary(t => t.GetProperty("name").GetString()!, StringComparer.Ordinal);
+                    JsonElement drawBatchProps = byName["draw_batch_geometry"].GetProperty("inputSchema").GetProperty("properties");
+                    AssertTrue(drawBatchProps.TryGetProperty("elements", out JsonElement elSchema), $"STDIO {modeValue} draw_batch_geometry exposes 'elements'");
+                    AssertTrue(drawBatchProps.TryGetProperty("default_layer", out _), $"STDIO {modeValue} draw_batch_geometry exposes 'default_layer'");
+                    AssertTrue(!drawBatchProps.TryGetProperty("elementsJson", out _), $"STDIO {modeValue} draw_batch_geometry omits 'elementsJson'");
+                    var elTypes = elSchema.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                    AssertTrue(elTypes.SetEquals(["array", "string"]), $"STDIO {modeValue} draw_batch_geometry.elements advertises array | string");
+
+                    JsonElement nativeOpsProps = byName["execute_native_batch"].GetProperty("inputSchema").GetProperty("properties");
+                    AssertTrue(nativeOpsProps.TryGetProperty("operations", out JsonElement opsSchema), $"STDIO {modeValue} execute_native_batch exposes 'operations'");
+                    AssertTrue(nativeOpsProps.TryGetProperty("rollback_on_error", out _), $"STDIO {modeValue} execute_native_batch exposes 'rollback_on_error'");
+                    var opsTypes = opsSchema.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                    AssertTrue(opsTypes.SetEquals(["array", "string"]), $"STDIO {modeValue} execute_native_batch.operations advertises array | string");
+
+                    JsonElement createLayerLw = byName["create_layer"].GetProperty("inputSchema").GetProperty("properties").GetProperty("lineweight");
+                    var lwTypes = createLayerLw.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                    AssertTrue(lwTypes.SetEquals(["string", "number", "boolean", "null"]), $"STDIO {modeValue} create_layer.lineweight advertises scalar anyOf");
+
+                    AssertTrue(byName["get_layers"].GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), $"STDIO {modeValue} get_layers exposes readOnlyHint=true");
+                    AssertTrue(byName["delete_entities"].GetProperty("annotations").GetProperty("destructiveHint").GetBoolean(), $"STDIO {modeValue} delete_entities exposes destructiveHint=true");
+
+                    if (modeValue == "granular")
+                    {
+                        JsonElement cmdsSchema = byName["execute_batch_commands"].GetProperty("inputSchema").GetProperty("properties").GetProperty("commands");
+                        var cmdTypes = cmdsSchema.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                        AssertTrue(cmdTypes.SetEquals(["array", "string"]), "STDIO granular execute_batch_commands.commands advertises array | string");
+
+                        JsonElement sysVarVal = byName["set_system_variable"].GetProperty("inputSchema").GetProperty("properties").GetProperty("value");
+                        var valTypes = sysVarVal.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                        AssertTrue(valTypes.SetEquals(["string", "number", "boolean"]), "STDIO granular set_system_variable.value advertises scalar anyOf");
+                    }
+                }
+            }
+
+            if (modeValue is "core" or "granular")
+            {
+                await SendAsync("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"measure_distance\",\"arguments\":{\"x1\":0,\"y1\":0,\"x2\":6,\"y2\":8}}}");
+                using (var distResp = await ReadJsonRpcAsync())
+                {
+                    AssertEqual(10, distResp.RootElement.GetProperty("id").GetInt32(), $"STDIO {modeValue} direct measure_distance id");
+                    JsonElement distResult = distResp.RootElement.GetProperty("result");
+                    AssertEqual(10.0, distResult.GetProperty("structuredContent").GetProperty("distance_2d").GetDouble(), $"STDIO {modeValue} direct measure_distance returns 10");
+                }
+
+                await SendAsync("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"draw_batch_geometry\",\"arguments\":{\"elements\":[{\"type\":\"line\",\"x1\":1,\"y1\":1,\"x2\":1,\"y2\":1}]}}}");
+                using (var batchErrResp = await ReadJsonRpcAsync())
+                {
+                    AssertEqual(11, batchErrResp.RootElement.GetProperty("id").GetInt32(), $"STDIO {modeValue} direct draw_batch_geometry native array id");
+                    JsonElement batchErrResult = batchErrResp.RootElement.GetProperty("result");
+                    AssertTrue(batchErrResult.GetProperty("isError").GetBoolean(), $"STDIO {modeValue} direct draw_batch_geometry client validation sets isError=true");
+                    string errText = batchErrResult.GetProperty("content")[0].GetProperty("text").GetString() ?? string.Empty;
+                    AssertTrue(!errText.Contains("expects a string", StringComparison.OrdinalIgnoreCase), $"STDIO {modeValue} direct draw_batch_geometry accepted native JSON array");
+                }
+
+                await SendAsync("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"draw_batch_geometry\",\"arguments\":{\"elements\":[],\"elementsJson\":\"[]\"}}}");
+                using (var dupResp = await ReadJsonRpcAsync())
+                {
+                    AssertEqual(12, dupResp.RootElement.GetProperty("id").GetInt32(), $"STDIO {modeValue} duplicate binding id");
+                    AssertTrue(dupResp.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), $"STDIO {modeValue} duplicate binding sets isError=true");
                 }
             }
 
