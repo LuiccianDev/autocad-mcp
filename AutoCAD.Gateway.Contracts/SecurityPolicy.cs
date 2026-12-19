@@ -407,4 +407,259 @@ public static class SecurityPolicy
 
         return true;
     }
+
+    /// <summary>
+    /// Resolves the effective <c>bBakAndRename</c> flag for <c>POST /documents/save</c>.
+    /// Defaults to <paramref name="isInPlace"/> when omitted so new-path saves write a copy
+    /// without rebinding the open document's path.
+    /// </summary>
+    public static bool ResolveSaveBakAndRename(bool? requestedBakAndRename, bool isInPlace) =>
+        isInPlace || (requestedBakAndRename ?? isInPlace);
+
+    /// <summary>
+    /// Evaluates Edit Guard, restricted mode, and read-only rules for <c>POST /documents/save</c>.
+    /// </summary>
+    public static GuardDecision EvaluateSaveDocumentGuard(
+        bool editGuardEnabled,
+        bool restrictedModeEnabled,
+        bool isManaged,
+        bool isReadOnly,
+        bool isInPlace,
+        bool bakAndRename,
+        bool existed,
+        bool overwrite,
+        bool createDirectories)
+    {
+        if (restrictedModeEnabled)
+        {
+            if (!isManaged)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Saving an unmanaged drawing is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+
+            if (createDirectories)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Directory creation (create_directories=true) on save is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+        }
+
+        if (editGuardEnabled && !isManaged)
+        {
+            if (isInPlace)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Drawing is protected by Edit Guard. Call allow_edit_document or save a copy to a new 'file_path'.");
+            }
+
+            if (bakAndRename)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Rebinding an unmanaged drawing via bak_and_rename=true is protected by Edit Guard. Call allow_edit_document or pass bak_and_rename=false.");
+            }
+
+            if (existed && overwrite)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Overwriting an existing file from an unmanaged drawing requires allow_edit_document.");
+            }
+
+            if (createDirectories)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Creating directories (create_directories=true) from an unmanaged drawing requires allow_edit_document.");
+            }
+        }
+
+        if (isReadOnly && (isInPlace || bakAndRename))
+        {
+            return GuardDecision.Deny(
+                "read_only",
+                "Drawing is open read-only. Provide a new 'file_path' with bak_and_rename=false to save a copy.");
+        }
+
+        return GuardDecision.Allow;
+    }
+
+    /// <summary>
+    /// Evaluates Edit Guard, restricted mode, and read-only rules for <c>POST /session/cancel</c>.
+    /// </summary>
+    public static GuardDecision EvaluateCancelCommandGuard(
+        bool editGuardEnabled,
+        bool restrictedModeEnabled,
+        bool isManaged,
+        bool isReadOnly)
+    {
+        if (restrictedModeEnabled)
+        {
+            return GuardDecision.Deny(
+                "restricted_mode",
+                "Command cancellation (/session/cancel) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+        }
+
+        if (isReadOnly)
+        {
+            return GuardDecision.Deny(
+                "read_only",
+                "Cannot cancel commands on a read-only drawing.");
+        }
+
+        if (editGuardEnabled && !isManaged)
+        {
+            return GuardDecision.Deny(
+                "edit_guard",
+                "Drawing is protected by Edit Guard. Call allow_edit_document before cancelling commands on it.");
+        }
+
+        return GuardDecision.Allow;
+    }
+
+    /// <summary>
+    /// Resolves the effective <c>read_only</c> flag for <c>POST /documents/open</c>,
+    /// defaulting to <see langword="true"/> whenever Edit Guard or restricted mode is active.
+    /// </summary>
+    public static bool ResolveOpenReadOnly(
+        bool? requestedReadOnly,
+        bool editGuardEnabled,
+        bool restrictedModeEnabled) =>
+        requestedReadOnly ?? (editGuardEnabled || restrictedModeEnabled);
+
+    /// <summary>
+    /// Evaluates Edit Guard and restricted mode rules for <c>POST /documents/open</c>,
+    /// including writable-open restrictions and MDI focus switching.
+    /// </summary>
+    public static GuardDecision EvaluateOpenDrawingGuard(
+        bool editGuardEnabled,
+        bool restrictedModeEnabled,
+        bool effectiveReadOnly,
+        bool hasActiveDocument,
+        bool activeIsManaged,
+        bool alreadyOpen,
+        bool targetIsManaged,
+        bool isSameDocument)
+    {
+        if (restrictedModeEnabled)
+        {
+            if (!effectiveReadOnly)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Opening drawings writable (read_only=false) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+
+            if (hasActiveDocument && !isSameDocument && !activeIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Switching MDI focus away from an unmanaged drawing is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+
+            if (alreadyOpen && !targetIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Activating an unmanaged drawing is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+        }
+
+        if (editGuardEnabled)
+        {
+            if (!alreadyOpen && !effectiveReadOnly)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Opening a drawing writable (read_only=false) is blocked while Edit Guard is active. Open with read_only=true.");
+            }
+
+            if (hasActiveDocument && !isSameDocument && !activeIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Current active drawing is protected by Edit Guard. Call allow_edit_document before switching MDI focus away from it.");
+            }
+
+            if (alreadyOpen && !targetIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Target drawing is protected by Edit Guard. Call allow_edit_document before activating it via automation.");
+            }
+        }
+
+        return GuardDecision.Allow;
+    }
+
+    /// <summary>
+    /// Evaluates Edit Guard and restricted mode rules for MDI focus switching in <c>POST /documents/activate</c>.
+    /// </summary>
+    public static GuardDecision EvaluateDocumentFocusGuard(
+        bool editGuardEnabled,
+        bool restrictedModeEnabled,
+        bool hasActiveDocument,
+        bool activeIsManaged,
+        bool targetIsManaged,
+        bool isSameDocument)
+    {
+        if (restrictedModeEnabled)
+        {
+            if (hasActiveDocument && !isSameDocument && !activeIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Switching MDI focus away from an unmanaged drawing is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+
+            if (!targetIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "restricted_mode",
+                    "Activating an unmanaged drawing is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+            }
+        }
+
+        if (editGuardEnabled)
+        {
+            if (hasActiveDocument && !isSameDocument && !activeIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Current active drawing is protected by Edit Guard. Call allow_edit_document before switching MDI focus away from it.");
+            }
+
+            if (!targetIsManaged)
+            {
+                return GuardDecision.Deny(
+                    "edit_guard",
+                    "Target drawing is protected by Edit Guard. Call allow_edit_document before activating it via automation.");
+            }
+        }
+
+        return GuardDecision.Allow;
+    }
+}
+
+/// <summary>
+/// Pure policy evaluation outcome returned by <see cref="SecurityPolicy"/> guard helpers.
+/// </summary>
+/// <param name="Allowed">True when the requested operation is permitted.</param>
+/// <param name="ErrorCode">Stable machine-readable Gateway error code when denied.</param>
+/// <param name="ErrorMessage">Human-readable rejection reason when denied.</param>
+public readonly record struct GuardDecision(
+    bool Allowed,
+    string? ErrorCode = null,
+    string? ErrorMessage = null)
+{
+    /// <summary>Represents an allowed operation.</summary>
+    public static GuardDecision Allow => new(true);
+
+    /// <summary>Creates a denied decision with a stable error code and message.</summary>
+    public static GuardDecision Deny(string errorCode, string errorMessage) =>
+        new(false, errorCode, errorMessage);
 }

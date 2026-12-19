@@ -30,6 +30,7 @@ internal static class Program
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
+        Run("SecurityPolicy enforces Edit Guard, read-only, and restricted mode on document lifecycle endpoints", TestDocumentLifecycleGuards);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
@@ -459,6 +460,18 @@ internal static class Program
             }
         }
 
+        var byName = new Dictionary<string, ToolDescriptor>(StringComparer.Ordinal);
+        foreach (ToolDescriptor tool in all)
+        {
+            byName[tool.Name] = tool;
+        }
+
+        foreach (string guardedDocTool in new[] { "cancel_command", "open_drawing", "save_drawing", "activate_document", "close_document" })
+        {
+            AssertTrue(byName.TryGetValue(guardedDocTool, out ToolDescriptor? desc) && desc.RequiresEditGuard,
+                $"Document lifecycle tool '{guardedDocTool}' must advertise requires_edit_guard=true");
+        }
+
         string sampleJson = System.Text.Json.JsonSerializer.Serialize(all[0], GatewayProtocol.WireJsonOptions);
         AssertTrue(sampleJson.Contains("\"requires_edit_guard\":false", StringComparison.Ordinal), "Descriptor serializes snake_case flags");
 
@@ -632,6 +645,225 @@ internal static class Program
                 Directory.Delete(dir, recursive: true);
             }
         }
+    }
+
+    private static void TestDocumentLifecycleGuards()
+    {
+        // 1. Save bak_and_rename resolution
+        AssertTrue(SecurityPolicy.ResolveSaveBakAndRename(null, isInPlace: true), "Omitted bak_and_rename defaults true for in-place saves");
+        AssertTrue(!SecurityPolicy.ResolveSaveBakAndRename(null, isInPlace: false), "Omitted bak_and_rename defaults false for new-path saves");
+        AssertTrue(SecurityPolicy.ResolveSaveBakAndRename(false, isInPlace: true), "In-place save always enables bak_and_rename");
+        AssertTrue(SecurityPolicy.ResolveSaveBakAndRename(true, isInPlace: false), "Explicit bak_and_rename=true preserved for new-path saves");
+        AssertTrue(!SecurityPolicy.ResolveSaveBakAndRename(false, isInPlace: false), "Explicit bak_and_rename=false preserved for new-path saves");
+
+        // 2. SaveDrawing guard matrix
+        GuardDecision saveCopyUnmanagedEditGuard = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            isManaged: false, isReadOnly: false,
+            isInPlace: false, bakAndRename: false,
+            existed: false, overwrite: false, createDirectories: false);
+        AssertTrue(saveCopyUnmanagedEditGuard.Allowed, "Read-only copy export on unmanaged drawing allowed under Edit Guard");
+
+        GuardDecision saveCopyReadOnlyEditGuard = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            isManaged: false, isReadOnly: true,
+            isInPlace: false, bakAndRename: false,
+            existed: false, overwrite: false, createDirectories: false);
+        AssertTrue(saveCopyReadOnlyEditGuard.Allowed, "Copy export without rebinding allowed on read-only unmanaged drawing under Edit Guard");
+
+        GuardDecision saveInPlaceUnmanaged = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            isManaged: false, isReadOnly: false,
+            isInPlace: true, bakAndRename: true,
+            existed: true, overwrite: false, createDirectories: false);
+        AssertTrue(!saveInPlaceUnmanaged.Allowed && saveInPlaceUnmanaged.ErrorCode == "edit_guard",
+            "In-place save on unmanaged drawing blocked by Edit Guard");
+
+        GuardDecision saveRebindUnmanaged = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            isManaged: false, isReadOnly: false,
+            isInPlace: false, bakAndRename: true,
+            existed: false, overwrite: false, createDirectories: false);
+        AssertTrue(!saveRebindUnmanaged.Allowed && saveRebindUnmanaged.ErrorCode == "edit_guard",
+            "New-path bak_and_rename=true on unmanaged drawing blocked by Edit Guard");
+
+        GuardDecision saveOverwriteUnmanaged = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            isManaged: false, isReadOnly: false,
+            isInPlace: false, bakAndRename: false,
+            existed: true, overwrite: true, createDirectories: false);
+        AssertTrue(!saveOverwriteUnmanaged.Allowed && saveOverwriteUnmanaged.ErrorCode == "edit_guard",
+            "Overwriting existing file from unmanaged drawing blocked by Edit Guard");
+
+        GuardDecision saveMkdirUnmanaged = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            isManaged: false, isReadOnly: false,
+            isInPlace: false, bakAndRename: false,
+            existed: false, overwrite: false, createDirectories: true);
+        AssertTrue(!saveMkdirUnmanaged.Allowed && saveMkdirUnmanaged.ErrorCode == "edit_guard",
+            "Directory creation on unmanaged drawing blocked by Edit Guard");
+
+        GuardDecision saveReadOnlyRebind = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: false, restrictedModeEnabled: false,
+            isManaged: true, isReadOnly: true,
+            isInPlace: false, bakAndRename: true,
+            existed: false, overwrite: false, createDirectories: false);
+        AssertTrue(!saveReadOnlyRebind.Allowed && saveReadOnlyRebind.ErrorCode == "read_only",
+            "Rebinding read-only drawing via bak_and_rename=true blocked with read_only");
+
+        GuardDecision saveReadOnlyInPlace = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: false, restrictedModeEnabled: false,
+            isManaged: true, isReadOnly: true,
+            isInPlace: true, bakAndRename: true,
+            existed: true, overwrite: false, createDirectories: false);
+        AssertTrue(!saveReadOnlyInPlace.Allowed && saveReadOnlyInPlace.ErrorCode == "read_only",
+            "In-place save on read-only drawing blocked with read_only");
+
+        GuardDecision saveUnmanagedRestricted = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true,
+            isManaged: false, isReadOnly: false,
+            isInPlace: false, bakAndRename: false,
+            existed: false, overwrite: false, createDirectories: false);
+        AssertTrue(!saveUnmanagedRestricted.Allowed && saveUnmanagedRestricted.ErrorCode == "restricted_mode",
+            "Unmanaged save blocked under restricted mode");
+
+        GuardDecision saveMkdirRestricted = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: true,
+            isManaged: true, isReadOnly: false,
+            isInPlace: false, bakAndRename: false,
+            existed: false, overwrite: false, createDirectories: true);
+        AssertTrue(!saveMkdirRestricted.Allowed && saveMkdirRestricted.ErrorCode == "restricted_mode",
+            "create_directories=true blocked under restricted mode even on managed drawing");
+
+        GuardDecision saveManagedRestricted = SecurityPolicy.EvaluateSaveDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: true,
+            isManaged: true, isReadOnly: false,
+            isInPlace: true, bakAndRename: true,
+            existed: true, overwrite: false, createDirectories: false);
+        AssertTrue(saveManagedRestricted.Allowed,
+            "Managed writable save without directory creation allowed under restricted mode");
+
+        // 3. CancelCommand guard matrix
+        GuardDecision cancelRestricted = SecurityPolicy.EvaluateCancelCommandGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true, isManaged: true, isReadOnly: false);
+        AssertTrue(!cancelRestricted.Allowed && cancelRestricted.ErrorCode == "restricted_mode",
+            "cancel_command blocked under restricted mode");
+
+        GuardDecision cancelUnmanagedEditGuard = SecurityPolicy.EvaluateCancelCommandGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false, isManaged: false, isReadOnly: false);
+        AssertTrue(!cancelUnmanagedEditGuard.Allowed && cancelUnmanagedEditGuard.ErrorCode == "edit_guard",
+            "cancel_command blocked on unmanaged drawing under Edit Guard");
+
+        GuardDecision cancelReadOnly = SecurityPolicy.EvaluateCancelCommandGuard(
+            editGuardEnabled: false, restrictedModeEnabled: false, isManaged: true, isReadOnly: true);
+        AssertTrue(!cancelReadOnly.Allowed && cancelReadOnly.ErrorCode == "read_only",
+            "cancel_command blocked on read-only drawing");
+
+        GuardDecision cancelManaged = SecurityPolicy.EvaluateCancelCommandGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false, isManaged: true, isReadOnly: false);
+        AssertTrue(cancelManaged.Allowed,
+            "cancel_command allowed on managed writable drawing under Edit Guard");
+
+        // 4. OpenDrawing read_only default and guard matrix
+        AssertTrue(!SecurityPolicy.ResolveOpenReadOnly(null, editGuardEnabled: false, restrictedModeEnabled: false),
+            "open_drawing defaults read_only=false when Edit Guard and restricted mode are off");
+        AssertTrue(SecurityPolicy.ResolveOpenReadOnly(null, editGuardEnabled: true, restrictedModeEnabled: false),
+            "open_drawing defaults read_only=true when Edit Guard is active");
+        AssertTrue(SecurityPolicy.ResolveOpenReadOnly(null, editGuardEnabled: false, restrictedModeEnabled: true),
+            "open_drawing defaults read_only=true when restricted mode is active");
+        AssertTrue(!SecurityPolicy.ResolveOpenReadOnly(false, editGuardEnabled: true, restrictedModeEnabled: true),
+            "Explicit read_only=false preserved for guard evaluation");
+
+        GuardDecision openWritableRestricted = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true,
+            effectiveReadOnly: false, hasActiveDocument: false, activeIsManaged: true,
+            alreadyOpen: false, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!openWritableRestricted.Allowed && openWritableRestricted.ErrorCode == "restricted_mode",
+            "open_drawing read_only=false rejected with restricted_mode");
+
+        GuardDecision openWritableEditGuard = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            effectiveReadOnly: false, hasActiveDocument: false, activeIsManaged: true,
+            alreadyOpen: false, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!openWritableEditGuard.Allowed && openWritableEditGuard.ErrorCode == "edit_guard",
+            "open_drawing read_only=false for new file rejected under Edit Guard");
+
+        GuardDecision openZeroDocReadOnly = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: true, restrictedModeEnabled: true,
+            effectiveReadOnly: true, hasActiveDocument: false, activeIsManaged: true,
+            alreadyOpen: false, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(openZeroDocReadOnly.Allowed,
+            "open_drawing read_only=true in zero-document state allowed under Edit Guard and restricted mode");
+
+        GuardDecision openAwayFromUnmanagedEditGuard = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            effectiveReadOnly: true, hasActiveDocument: true, activeIsManaged: false,
+            alreadyOpen: false, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!openAwayFromUnmanagedEditGuard.Allowed && openAwayFromUnmanagedEditGuard.ErrorCode == "edit_guard",
+            "open_drawing rejects switching focus away from unmanaged active drawing under Edit Guard");
+
+        GuardDecision openAwayFromUnmanagedRestricted = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true,
+            effectiveReadOnly: true, hasActiveDocument: true, activeIsManaged: false,
+            alreadyOpen: false, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!openAwayFromUnmanagedRestricted.Allowed && openAwayFromUnmanagedRestricted.ErrorCode == "restricted_mode",
+            "open_drawing rejects switching focus away from unmanaged active drawing under restricted mode");
+
+        GuardDecision openAlreadyOpenUnmanaged = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            effectiveReadOnly: true, hasActiveDocument: true, activeIsManaged: true,
+            alreadyOpen: true, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!openAlreadyOpenUnmanaged.Allowed && openAlreadyOpenUnmanaged.ErrorCode == "edit_guard",
+            "open_drawing rejects activating an already-open unmanaged drawing under Edit Guard");
+
+        GuardDecision openAlreadyOpenManaged = SecurityPolicy.EvaluateOpenDrawingGuard(
+            editGuardEnabled: true, restrictedModeEnabled: true,
+            effectiveReadOnly: true, hasActiveDocument: true, activeIsManaged: true,
+            alreadyOpen: true, targetIsManaged: true, isSameDocument: false);
+        AssertTrue(openAlreadyOpenManaged.Allowed,
+            "open_drawing allows focusing an already-open managed drawing from a managed active drawing");
+
+        // 5. ActivateDocument focus guard matrix
+        GuardDecision activateUnmanagedEditGuard = SecurityPolicy.EvaluateDocumentFocusGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            hasActiveDocument: true, activeIsManaged: true, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!activateUnmanagedEditGuard.Allowed && activateUnmanagedEditGuard.ErrorCode == "edit_guard",
+            "activate_document rejects activating unmanaged drawing under Edit Guard");
+
+        GuardDecision activateAwayFromUnmanagedEditGuard = SecurityPolicy.EvaluateDocumentFocusGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false,
+            hasActiveDocument: true, activeIsManaged: false, targetIsManaged: true, isSameDocument: false);
+        AssertTrue(!activateAwayFromUnmanagedEditGuard.Allowed && activateAwayFromUnmanagedEditGuard.ErrorCode == "edit_guard",
+            "activate_document rejects switching away from unmanaged active drawing under Edit Guard");
+
+        GuardDecision activateUnmanagedRestricted = SecurityPolicy.EvaluateDocumentFocusGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true,
+            hasActiveDocument: true, activeIsManaged: true, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(!activateUnmanagedRestricted.Allowed && activateUnmanagedRestricted.ErrorCode == "restricted_mode",
+            "activate_document rejects activating unmanaged drawing under restricted mode");
+
+        GuardDecision activateAwayFromUnmanagedRestricted = SecurityPolicy.EvaluateDocumentFocusGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true,
+            hasActiveDocument: true, activeIsManaged: false, targetIsManaged: true, isSameDocument: false);
+        AssertTrue(!activateAwayFromUnmanagedRestricted.Allowed && activateAwayFromUnmanagedRestricted.ErrorCode == "restricted_mode",
+            "activate_document rejects switching away from unmanaged active drawing under restricted mode");
+
+        GuardDecision activateManagedToManaged = SecurityPolicy.EvaluateDocumentFocusGuard(
+            editGuardEnabled: true, restrictedModeEnabled: true,
+            hasActiveDocument: true, activeIsManaged: true, targetIsManaged: true, isSameDocument: false);
+        AssertTrue(activateManagedToManaged.Allowed,
+            "activate_document allows switching between managed drawings under Edit Guard and restricted mode");
+
+        GuardDecision activateUnguarded = SecurityPolicy.EvaluateDocumentFocusGuard(
+            editGuardEnabled: false, restrictedModeEnabled: false,
+            hasActiveDocument: true, activeIsManaged: false, targetIsManaged: false, isSameDocument: false);
+        AssertTrue(activateUnguarded.Allowed,
+            "activate_document preserves default behavior when Edit Guard and restricted mode are off");
+
+        AssertEqual(403, GatewayProtocol.MapErrorCodeToHttpStatus("edit_guard"), "edit_guard maps to 403");
+        AssertEqual(403, GatewayProtocol.MapErrorCodeToHttpStatus("restricted_mode"), "restricted_mode maps to 403");
+        AssertEqual(409, GatewayProtocol.MapErrorCodeToHttpStatus("read_only"), "read_only maps to 409");
+        AssertEqual(409, GatewayProtocol.MapErrorCodeToHttpStatus("busy"), "busy maps to 409");
     }
 
     private static byte[] ConcatBytes(this byte[] first, byte[] second)
