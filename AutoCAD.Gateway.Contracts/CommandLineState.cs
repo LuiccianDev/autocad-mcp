@@ -19,6 +19,16 @@ public sealed record CommandLineState(
     /// <summary>CMDACTIVE bit indicating an open modal dialog that Ctrl+C cannot dismiss.</summary>
     public const int DialogBit = 8;
 
+    /// <summary>CMDACTIVE bit indicating AutoLISP is actively unwinding inside an ObjectARX callback.</summary>
+    public const int LispActiveBit = 32;
+
+    /// <summary>
+    /// Classifies CMDACTIVE and CMDNAMES sampled synchronously inside a <c>[LispFunction]</c> callback,
+    /// masking <see cref="LispActiveBit"/> so the unwinding evaluation wrapper is not misreported as a pending command.
+    /// </summary>
+    public static CommandLineState? FromLispCallback(int cmdActive, string? cmdNames) =>
+        FromSystemVariables(cmdActive & ~LispActiveBit, cmdNames);
+
     /// <summary>
     /// Classifies CMDACTIVE and CMDNAMES values; returns null when the command line is idle.
     /// </summary>

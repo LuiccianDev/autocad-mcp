@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Threading;
 using Autodesk.AutoCAD.ApplicationServices;
 
 namespace AutoCAD.Gateway.Core;
@@ -13,6 +14,7 @@ public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
 
     private readonly ConcurrentQueue<QueuedCommand> _commandQueue = new();
     private readonly EventHandler _idleHandler;
+    private int _idleSubscribed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AutoCADCommandDispatcher"/> class.
@@ -30,12 +32,40 @@ public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
     public void EnqueueCommand(Document expectedDocument, string command) =>
         EnqueueInternal(expectedDocument, command);
 
+    /// <inheritdoc/>
+    public void DispatchCommand(Document document, string command)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (string.IsNullOrWhiteSpace(command)) return;
+
+        // \x03\x03 cancels any previous stuck command before injecting the payload.
+        string safeCommand = "\x03\x03" + command;
+        document.SendStringToExecute(safeCommand, true, false, false);
+    }
+
     private void EnqueueInternal(Document? expectedDocument, string command)
     {
         if (string.IsNullOrWhiteSpace(command)) return;
 
         _commandQueue.Enqueue(new QueuedCommand(expectedDocument, command));
-        Autodesk.AutoCAD.ApplicationServices.Application.Idle += _idleHandler;
+        SubscribeIdleIfNeeded();
+    }
+
+    private void SubscribeIdleIfNeeded()
+    {
+        if (Interlocked.CompareExchange(ref _idleSubscribed, 1, 0) == 0)
+        {
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Application.Idle += _idleHandler;
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _idleSubscribed, 0);
+                throw;
+            }
+        }
+
         MainThread.WakeMainWindowLoop();
     }
 
@@ -46,35 +76,45 @@ public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
     {
         // Unbind immediately to avoid repeated invocation or tight loops on UI thread
         Autodesk.AutoCAD.ApplicationServices.Application.Idle -= _idleHandler;
+        Interlocked.Exchange(ref _idleSubscribed, 0);
 
-        Document doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
-        if (doc == null) return;
+        Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
+        if (doc is null) return;
 
-        while (_commandQueue.TryDequeue(out QueuedCommand item))
+        try
         {
-            if (string.IsNullOrEmpty(item.Command)) continue;
-
-            if (item.ExpectedDocument is not null && !ReferenceEquals(doc, item.ExpectedDocument))
+            while (_commandQueue.TryDequeue(out QueuedCommand item))
             {
-                System.Diagnostics.Trace.TraceWarning(
-                    "Dropped queued /execute command because MdiActiveDocument switched before idle dispatch.");
-                continue;
-            }
+                if (string.IsNullOrEmpty(item.Command)) continue;
 
-            try
-            {
-                Acad.ValidateWritable(doc, DocumentSessionManager.GetOrCreate(doc), requireIdle: false);
-            }
-            catch (AcadGatewayException ex)
-            {
-                System.Diagnostics.Trace.TraceWarning(
-                    "Dropped queued /execute command at idle time due to write guard ({0}): {1}", ex.Code, ex.Message);
-                continue;
-            }
+                if (item.ExpectedDocument is not null && !ReferenceEquals(doc, item.ExpectedDocument))
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        "Dropped queued /execute command because MdiActiveDocument switched before idle dispatch.");
+                    continue;
+                }
 
-            // \x03\x03 cancels any previous stuck command before injecting the payload.
-            string safeCommand = "\x03\x03" + item.Command;
-            doc.SendStringToExecute(safeCommand, true, false, false);
+                try
+                {
+                    Acad.ValidateWritable(doc, DocumentSessionManager.GetOrCreate(doc), requireIdle: false);
+                }
+                catch (AcadGatewayException ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        "Dropped queued /execute command at idle time due to write guard ({0}): {1}", ex.Code, ex.Message);
+                    continue;
+                }
+
+                DispatchCommand(doc, item.Command);
+            }
+        }
+        finally
+        {
+            // Re-arm if a background caller enqueued while we were detaching or draining.
+            if (!_commandQueue.IsEmpty)
+            {
+                SubscribeIdleIfNeeded();
+            }
         }
     }
 }

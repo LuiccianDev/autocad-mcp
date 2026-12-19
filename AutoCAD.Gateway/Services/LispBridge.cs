@@ -30,6 +30,7 @@ public static class LispBridge
         internal readonly string Source = source;
         internal readonly TaskCompletionSource<object?> Completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal volatile CommandLineState? CommandLine;
     }
 
     private static readonly ConcurrentDictionary<string, PendingRequest> Requests = new();
@@ -56,6 +57,7 @@ public static class LispBridge
         string token = values[0].Value?.ToString() ?? string.Empty;
         if (Requests.TryGetValue(token, out PendingRequest? pending))
         {
+            pending.CommandLine = TryCaptureCallbackCommandState();
             try
             {
                 pending.Completion.TrySetResult(ConvertResult(values.Skip(1).ToArray()));
@@ -86,6 +88,7 @@ public static class LispBridge
 
         if (Requests.TryGetValue(token, out PendingRequest? pending))
         {
+            pending.CommandLine = TryCaptureCallbackCommandState();
             pending.Completion.TrySetException(new AcadGatewayException("lisp_error", message));
         }
 
@@ -221,9 +224,8 @@ public static class LispBridge
             }
             catch (TimeoutException)
             {
-                CommandLineState? leftover = await ReadCommandLineAsync().ConfigureAwait(false);
-                await TryCancelActiveCommandAsync().ConfigureAwait(false);
-                string hint = leftover?.CmdActive is int ca && (ca & 8) != 0
+                CommandLineState? leftover = await ReadAndCancelOnTimeoutAsync().ConfigureAwait(false);
+                string hint = leftover?.CmdActive is int ca && (ca & CommandLineState.DialogBit) != 0
                     ? "A modal dialog (for example SECURELOAD trust prompt or file dialog) is blocking AutoCAD."
                     : (leftover?.Hint ?? "A modal dialog or interactive prompt may still be open in AutoCAD.");
                 throw new AcadGatewayException(
@@ -233,11 +235,10 @@ public static class LispBridge
             }
             catch (AcadGatewayException ex) when (ex.Code == "lisp_error")
             {
-                CommandLineState? leftover = await ReadCommandLineAsync().ConfigureAwait(false);
-                throw new AcadGatewayException(ex.Code, ex.Message, leftover?.Hint);
+                throw new AcadGatewayException(ex.Code, ex.Message, pending.CommandLine?.Hint);
             }
 
-            CommandLineState? commandLine = await ReadCommandLineAsync().ConfigureAwait(false);
+            CommandLineState? commandLine = pending.CommandLine;
             double durationMs = Stopwatch.GetElapsedTime(startTick).TotalMilliseconds;
             return new LispEvalResult(value, documentName, commandLine, Math.Round(durationMs, 2));
         }
@@ -268,32 +269,48 @@ public static class LispBridge
         return sb.ToString();
     }
 
-    private static async Task TryCancelActiveCommandAsync()
+    private static CommandLineState? TryCaptureCallbackCommandState()
     {
         try
         {
-            await MainThread.InvokeAsync(() =>
-            {
-                Acad.ActiveDocument.SendStringToExecute("\x03\x03", true, false, false);
-            }, 500).ConfigureAwait(false);
+            var (active, names) = Acad.ReadCommandState();
+            return CommandLineState.FromLispCallback(active, names);
         }
         catch (System.Exception ex)
         {
-            System.Diagnostics.Trace.TraceWarning("Best-effort AutoLISP timeout cancellation failed: {0}", ex.Message);
+            System.Diagnostics.Trace.TraceWarning("Failed to capture command-line state inside AutoLISP callback: {0}", ex.Message);
+            return null;
         }
     }
 
-    private static async Task<CommandLineState?> ReadCommandLineAsync()
+    private static async Task<CommandLineState?> ReadAndCancelOnTimeoutAsync()
     {
         try
         {
-            var (active, names) = await MainThread.InvokeAsync(Acad.ReadCommandState, CommandStateWaitMs)
-                .ConfigureAwait(false);
-            return CommandLineState.FromSystemVariables(active, names);
+            return await MainThread.InvokeAsync(() =>
+            {
+                var (active, names) = Acad.ReadCommandState();
+                CommandLineState? state = CommandLineState.FromSystemVariables(active, names);
+                try
+                {
+                    Acad.ActiveDocument.SendStringToExecute("\x03\x03", true, false, false);
+                }
+                catch (System.Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Best-effort AutoLISP timeout cancellation failed: {0}", ex.Message);
+                }
+
+                return state;
+            }, CommandStateWaitMs).ConfigureAwait(false);
         }
         catch (AcadGatewayException ex) when (ex.Code is "timeout" or "gateway_stopped")
         {
             return CommandLineState.NotRead(CommandStateWaitMs);
+        }
+        catch (System.Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning("Best-effort AutoLISP timeout recovery failed: {0}", ex.Message);
+            return null;
         }
     }
 
