@@ -7,7 +7,9 @@ from typing import Any
 from autocad_mcp import runtime
 from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, parse_points
 from autocad_mcp.policy import (
+    COORDINATE_FILE_EXTENSIONS,
     MAX_BATCH_OPERATIONS,
+    MAX_GEOMETRY_VERTICES,
     RASTER_IMAGE_EXTENSIONS,
     error_json,
     has_control_chars,
@@ -76,13 +78,40 @@ async def draw_line(
 
 
 @domain.tool(name="draw_polyline")
-async def draw_polyline(points: str, closed: bool = False, layer: str = "0") -> str:
-    """Draw a 2D polyline from 'x1,y1;x2,y2;...' coordinates in meters."""
+async def draw_polyline(
+    points: str | None = None,
+    closed: bool = False,
+    layer: str = "0",
+    file_path: str | None = None,
+) -> str:
+    """Draw a 2D polyline in meters from inline 'x1,y1;x2,y2;...' coordinates or a local coordinate file (.csv, .xyz, .json)."""
+    if not is_valid_symbol_name(layer):
+        return error_json(f"Invalid layer name: '{layer}'.")
+
+    has_points = bool(points and points.strip())
+    has_file_path = bool(file_path and file_path.strip())
+    if has_points == has_file_path:
+        return error_json("Provide either 'points' or 'file_path', not both or neither.")
+
+    if has_file_path:
+        ok, norm_path, err = validate_local_file_path(file_path, COORDINATE_FILE_EXTENSIONS)
+        if not ok:
+            return error_json(err or "Invalid coordinate file path.", code="invalid_path")
+        return await runtime.gateway.post_json(
+            "entities/create",
+            {
+                "type": "polyline",
+                "file_path": norm_path,
+                "closed": bool(closed),
+                "layer": layer.strip(),
+            },
+        )
+
     pts = parse_points(points, 2)
     if not pts or len(pts) < 2:
         return error_json("At least 2 vertices in 'x1,y1;x2,y2;...' format are required.")
-    if not is_valid_symbol_name(layer):
-        return error_json(f"Invalid layer name: '{layer}'.")
+    if len(pts) > MAX_GEOMETRY_VERTICES:
+        return error_json(f"Polyline cannot exceed {MAX_GEOMETRY_VERTICES} vertices.")
 
     return await runtime.gateway.post_json(
         "entities/create",

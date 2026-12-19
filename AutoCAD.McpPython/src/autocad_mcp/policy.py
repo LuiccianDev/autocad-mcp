@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import math
 import ntpath
+import os
 import re
 from typing import Any
 from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, normalize_batch_element
 
 RASTER_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif")
+COORDINATE_FILE_EXTENSIONS: tuple[str, ...] = (".csv", ".xyz", ".json")
 DWG_VERSIONS = frozenset({
     "current",
     "2018", "ac1032",
@@ -35,6 +37,7 @@ MAX_TABLE_ROWS = 200
 MAX_TABLE_COLS = 50
 MAX_CROSS_SECTION_SAMPLES = 200
 MAX_GEOMETRY_VERTICES = 10_000
+MAX_CONTEXT_INLINE_BYTES = 512 * 1024
 MAX_JSON_INPUT_BYTES = 16 * 1024 * 1024
 MIN_LISP_TIMEOUT_MS = 250
 DEFAULT_LISP_TIMEOUT_MS = 15_000
@@ -109,9 +112,14 @@ def is_valid_entity_handle(handle: str | None) -> bool:
     return int(h, 16) > 0
 
 
+_WSL_MNT_RE = re.compile(r"^/mnt/([a-zA-Z])/(.*)$")
+
+
 def validate_local_file_path(
     path: str | None,
     allowed_extensions: tuple[str, ...] = (),
+    *,
+    translate_wsl: bool | None = None,
 ) -> tuple[bool, str, str | None]:
     """Validate and canonicalize an absolute Windows local path without traversal or UNC prefixes."""
     if not path or not path.strip():
@@ -124,6 +132,29 @@ def validate_local_file_path(
 
     if trimmed.startswith(("\\\\", "//", "\\/", "/\\")):
         return False, "", "UNC or device network paths are not permitted."
+
+    if translate_wsl is None:
+        translate_wsl = os.environ.get("AUTOCAD_MCP_TRANSLATE_WSL_PATHS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+    wsl_match = _WSL_MNT_RE.match(trimmed)
+    if wsl_match:
+        drive = wsl_match.group(1).upper()
+        rest = wsl_match.group(2).replace("/", "\\")
+        win_candidate = f"{drive}:\\{rest}"
+        if translate_wsl:
+            trimmed = win_candidate
+        else:
+            return (
+                False,
+                "",
+                f"WSL path '{trimmed}' cannot be read directly by the Windows AutoCAD Gateway. "
+                f"Supply a Windows drive path such as '{win_candidate}' or enable WSL translation "
+                "via AUTOCAD_MCP_TRANSLATE_WSL_PATHS=1.",
+            )
 
     colon_idx = trimmed.find(":")
     if colon_idx >= 0 and (colon_idx != 1 or not trimmed[0].isascii() or not trimmed[0].isalpha() or ":" in trimmed[2:]):
@@ -145,6 +176,14 @@ def validate_local_file_path(
         and trimmed[2] in ("\\", "/")
     )
     if not is_win_abs:
+        if trimmed.startswith("/"):
+            return (
+                False,
+                "",
+                f"POSIX path '{trimmed}' cannot be read by the Windows AutoCAD Gateway. "
+                "Supply an absolute Windows drive path (for example C:\\folder\\file.csv) or "
+                "place the file on a mounted Windows drive and translate /mnt/<drive>/... to <DRIVE>:\\....",
+            )
         return False, "", "File path must be an absolute local Windows path (for example C:\\folder\\file)."
 
     normalized = ntpath.normpath(trimmed)
@@ -433,11 +472,13 @@ def normalize_space(raw: str | None, layout_name: str | None = None) -> tuple[st
 
 __all__ = [
     "BLOCKED_SYSTEM_VARIABLES",
+    "COORDINATE_FILE_EXTENSIONS",
     "DEFAULT_LISP_LOAD_TIMEOUT_MS",
     "DEFAULT_LISP_TIMEOUT_MS",
     "DWG_VERSIONS",
     "GUIDE_ROUTE",
     "MAX_BATCH_OPERATIONS",
+    "MAX_CONTEXT_INLINE_BYTES",
     "MAX_CROSS_SECTION_SAMPLES",
     "MAX_GEOMETRY_VERTICES",
     "MAX_JSON_INPUT_BYTES",

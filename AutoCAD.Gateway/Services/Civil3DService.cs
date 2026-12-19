@@ -283,7 +283,7 @@ public sealed class Civil3DService : ICivil3DService
         });
 
     /// <inheritdoc/>
-    public Task<string> CreateAlignmentAsync(CreateAlignmentRequest request)
+    public async Task<string> CreateAlignmentAsync(CreateAlignmentRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
         string name = request.Name?.Trim() ?? string.Empty;
@@ -292,17 +292,7 @@ public sealed class Civil3DService : ICivil3DService
             throw new AcadGatewayException("bad_argument", "Valid alignment 'name' is required.");
         }
 
-        List<PointXY>? pis = request.Points;
-        if (pis == null || pis.Count < 2 || pis.Count > SecurityPolicy.MaxGeometryVertices)
-        {
-            throw new AcadGatewayException(
-                "bad_argument",
-                $"Alignment requires between 2 and {SecurityPolicy.MaxGeometryVertices} PI points.");
-        }
-
-        if (pis.Any(p => !double.IsFinite(p.X) || !double.IsFinite(p.Y)) ||
-            !double.IsFinite(request.Radius) ||
-            request.Radius < 0)
+        if (!double.IsFinite(request.Radius) || request.Radius < 0)
         {
             throw new AcadGatewayException("bad_argument", "Coordinates and non-negative radius must be finite numbers.");
         }
@@ -313,13 +303,56 @@ public sealed class Civil3DService : ICivil3DService
             throw new AcadGatewayException("bad_argument", $"Invalid layer name '{layerName}'.");
         }
 
+        bool hasInlinePoints = request.Points is not null;
+        bool hasFilePath = !string.IsNullOrWhiteSpace(request.FilePath);
+        if (hasInlinePoints == hasFilePath)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                "Supply either inline 'points' or 'file_path', not both or neither.");
+        }
+
+        List<PointXY> pis;
+        if (hasFilePath)
+        {
+            try
+            {
+                List<CoordinateFileParser.PolylineVertex> parsed = await Task.Run(
+                    () => CoordinateFileParser.Parse2DFile(request.FilePath, minPoints: 2, allowBulge: false)).ConfigureAwait(false);
+                pis = new List<PointXY>(parsed.Count);
+                foreach (var v in parsed)
+                {
+                    pis.Add(new PointXY { X = v.X, Y = v.Y });
+                }
+            }
+            catch (CoordinateFileException ex)
+            {
+                throw new AcadGatewayException(ex.Code, ex.Message);
+            }
+        }
+        else
+        {
+            pis = request.Points!;
+            if (pis.Count < 2 || pis.Count > SecurityPolicy.MaxGeometryVertices)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"Alignment requires between 2 and {SecurityPolicy.MaxGeometryVertices} PI points.");
+            }
+
+            if (pis.Any(p => !double.IsFinite(p.X) || !double.IsFinite(p.Y)))
+            {
+                throw new AcadGatewayException("bad_argument", "Coordinates and non-negative radius must be finite numbers.");
+            }
+        }
+
         List<(double X, double Y, double Bulge)>? vertices = AlignmentGeometry.BuildVertices(pis, request.Radius, out string? geomErr);
         if (vertices == null)
         {
             throw new AcadGatewayException("bad_argument", geomErr ?? "Invalid alignment geometry.");
         }
 
-        return Acad.Write(ctx =>
+        return await Acad.Write(ctx =>
         {
             CivilDocument civil = RequireCivilDoc();
             if (FindAlignment(ctx.Tr, name, exactMatch: true) != null)
@@ -370,11 +403,11 @@ public sealed class Civil3DService : ICivil3DService
                 document = ctx.Doc.Name,
                 revision = ctx.Session.Revision,
             }, GatewayProtocol.WireJsonOptions);
-        }, requireIdle: true);
+        }, requireIdle: true).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
-    public Task<string> CreateSurfaceAsync(CreateSurfaceRequest request)
+    public async Task<string> CreateSurfaceAsync(CreateSurfaceRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
         string name = request.Name?.Trim() ?? string.Empty;
@@ -383,20 +416,50 @@ public sealed class Civil3DService : ICivil3DService
             throw new AcadGatewayException("bad_argument", "Valid surface 'name' is required.");
         }
 
-        List<PointXYZ>? pts = request.Points;
-        if (pts == null || pts.Count < 3 || pts.Count > SecurityPolicy.MaxGeometryVertices)
+        bool hasInlinePoints = request.Points is not null;
+        bool hasFilePath = !string.IsNullOrWhiteSpace(request.FilePath);
+        if (hasInlinePoints == hasFilePath)
         {
             throw new AcadGatewayException(
                 "bad_argument",
-                $"Surface creation requires between 3 and {SecurityPolicy.MaxGeometryVertices} points.");
+                "Supply either inline 'points' or 'file_path', not both or neither.");
         }
 
-        if (pts.Any(p => !double.IsFinite(p.X) || !double.IsFinite(p.Y) || !double.IsFinite(p.Z)))
+        List<PointXYZ> pts;
+        if (hasFilePath)
         {
-            throw new AcadGatewayException("bad_argument", "All survey coordinates must be finite numbers.");
+            try
+            {
+                List<CoordinateFileParser.Point3> parsed = await Task.Run(
+                    () => CoordinateFileParser.Parse3DFile(request.FilePath, minPoints: 3)).ConfigureAwait(false);
+                pts = new List<PointXYZ>(parsed.Count);
+                foreach (var p in parsed)
+                {
+                    pts.Add(new PointXYZ { X = p.X, Y = p.Y, Z = p.Z });
+                }
+            }
+            catch (CoordinateFileException ex)
+            {
+                throw new AcadGatewayException(ex.Code, ex.Message);
+            }
+        }
+        else
+        {
+            pts = request.Points!;
+            if (pts.Count < 3 || pts.Count > SecurityPolicy.MaxGeometryVertices)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"Surface creation requires between 3 and {SecurityPolicy.MaxGeometryVertices} points.");
+            }
+
+            if (pts.Any(p => !double.IsFinite(p.X) || !double.IsFinite(p.Y) || !double.IsFinite(p.Z)))
+            {
+                throw new AcadGatewayException("bad_argument", "All survey coordinates must be finite numbers.");
+            }
         }
 
-        return Acad.Write(ctx =>
+        return await Acad.Write(ctx =>
         {
             if (FindSurface(ctx.Tr, name, exactMatch: true) != null)
             {
@@ -423,7 +486,7 @@ public sealed class Civil3DService : ICivil3DService
                 document = ctx.Doc.Name,
                 revision = ctx.Session.Revision,
             }, GatewayProtocol.WireJsonOptions);
-        }, requireIdle: true);
+        }, requireIdle: true).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

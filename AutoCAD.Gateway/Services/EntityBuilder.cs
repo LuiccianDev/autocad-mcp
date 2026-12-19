@@ -19,7 +19,8 @@ internal static class EntityBuilder
         JsonElement spec,
         string? explicitType,
         string fallbackLayer = "0",
-        BlockTableRecord? targetSpace = null)
+        BlockTableRecord? targetSpace = null,
+        IReadOnlyList<CoordinateFileParser.PolylineVertex>? preParsedPolylineVertices = null)
     {
         string entityType = (explicitType ?? string.Empty).Trim().ToLowerInvariant();
         if (entityType.Length == 0)
@@ -28,7 +29,7 @@ internal static class EntityBuilder
         }
 
         BlockTableRecord space = targetSpace ?? DatabaseHelpers.OpenSpace(db, tr, DatabaseHelpers.GetStringOpt(spec, "space"), OpenMode.ForWrite);
-        Entity created = BuildEntity(db, tr, spec, entityType);
+        Entity created = BuildEntity(db, tr, spec, entityType, preParsedPolylineVertices);
         bool added = false;
 
         try
@@ -63,12 +64,17 @@ internal static class EntityBuilder
         }
     }
 
-    private static Entity BuildEntity(Database db, Transaction tr, JsonElement spec, string entityType)
+    private static Entity BuildEntity(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        string entityType,
+        IReadOnlyList<CoordinateFileParser.PolylineVertex>? preParsedPolylineVertices)
     {
         return entityType switch
         {
             "line" => BuildLine(spec),
-            "polyline" or "lwpolyline" => BuildPolyline(spec),
+            "polyline" or "lwpolyline" => BuildPolyline(spec, preParsedPolylineVertices),
             "rectangle" or "rect" => BuildRectangle(spec),
             "circle" => BuildCircle(spec),
             "arc" => BuildArc(spec),
@@ -91,8 +97,38 @@ internal static class EntityBuilder
         return new Line(p1, p2);
     }
 
-    private static Polyline BuildPolyline(JsonElement spec)
+    private static Polyline BuildPolyline(
+        JsonElement spec,
+        IReadOnlyList<CoordinateFileParser.PolylineVertex>? preParsedVertices)
     {
+        if (preParsedVertices is not null)
+        {
+            if (preParsedVertices.Count < 2 || preParsedVertices.Count > SecurityPolicy.MaxGeometryVertices)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"Polyline requires between 2 and {SecurityPolicy.MaxGeometryVertices} vertices.");
+            }
+
+            var plFromFile = new Polyline(preParsedVertices.Count);
+            try
+            {
+                for (int i = 0; i < preParsedVertices.Count; i++)
+                {
+                    var v = preParsedVertices[i];
+                    plFromFile.AddVertexAt(i, new Point2d(v.X, v.Y), v.Bulge, 0, 0);
+                }
+
+                plFromFile.Closed = DatabaseHelpers.GetBoolOpt(spec, "closed") ?? false;
+                return plFromFile;
+            }
+            catch
+            {
+                plFromFile.Dispose();
+                throw;
+            }
+        }
+
         if (!spec.TryGetProperty("points", out JsonElement ptsEl) || ptsEl.ValueKind != JsonValueKind.Array)
         {
             throw new AcadGatewayException("bad_argument", "Polyline requires a 'points' array of vertices.");

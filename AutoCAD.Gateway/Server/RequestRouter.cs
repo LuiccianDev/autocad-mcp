@@ -104,9 +104,17 @@ public sealed class RequestRouter
         add("GET", GatewayRoutes.ContextSelection, static async (r, _) => (200, await r._contextReader.ReadSelectionCountAsync()));
         add("GET", GatewayRoutes.ContextEntities, static async (r, _) => (200, await r._contextReader.ReadEntityCountsAsync()));
         add("GET", GatewayRoutes.ContextInfo, static async (r, _) => (200, await r._contextReader.ReadDrawingInfoAsync()));
-        add("GET", GatewayRoutes.ContextLayers, static async (r, _) => (200, await r._contextReader.ReadLayersAsync()));
+        add("GET", GatewayRoutes.ContextLayers, static async (r, ctx) =>
+        {
+            ParseContextListQuery(ctx.Query, out int? limit, out int? offset, out bool spillToFile);
+            return (200, await r._contextReader.ReadLayersAsync(limit, offset, spillToFile));
+        });
         add("GET", GatewayRoutes.ContextExtents, static async (r, _) => (200, await r._contextReader.ReadExtentsAsync()));
-        add("GET", GatewayRoutes.ContextTexts, static async (r, _) => (200, await r._contextReader.ReadTextsAsync()));
+        add("GET", GatewayRoutes.ContextTexts, static async (r, ctx) =>
+        {
+            ParseContextListQuery(ctx.Query, out int? limit, out int? offset, out bool spillToFile);
+            return (200, await r._contextReader.ReadTextsAsync(limit, offset, spillToFile));
+        });
         add("GET", GatewayRoutes.ContextBlocks, static async (r, _) => (200, await r._contextReader.ReadBlocksAsync()));
         add("GET", GatewayRoutes.ContextScreenshot, static async (r, ctx) =>
         {
@@ -261,14 +269,12 @@ public sealed class RequestRouter
         });
         RegisterCivil("POST", GatewayRoutes.CivilCreateAlignment, static (civil, ctx) =>
         {
-            JsonElement bodyEl = DatabaseHelpers.ParseJsonObject(ctx.Body);
-            var req = DeserializeOrThrow<CreateAlignmentRequest>(bodyEl);
+            var req = DeserializeBodyOrThrow<CreateAlignmentRequest>(ctx.Body);
             return civil.CreateAlignmentAsync(req);
         });
         RegisterCivil("POST", GatewayRoutes.CivilCreateSurface, static (civil, ctx) =>
         {
-            JsonElement bodyEl = DatabaseHelpers.ParseJsonObject(ctx.Body);
-            var req = DeserializeOrThrow<CreateSurfaceRequest>(bodyEl);
+            var req = DeserializeBodyOrThrow<CreateSurfaceRequest>(ctx.Body);
             return civil.CreateSurfaceAsync(req);
         });
     }
@@ -340,62 +346,8 @@ public sealed class RequestRouter
         return (result.StatusCode, StampDurationAndNormalizeJson(result.ResponseBody, durationMs));
     }
 
-    private static string StampDurationAndNormalizeJson(string jsonBody, double durationMs)
-    {
-        if (string.IsNullOrWhiteSpace(jsonBody))
-        {
-            return jsonBody;
-        }
-
-        ReadOnlySpan<char> span = jsonBody.AsSpan().TrimEnd();
-        int closeIdx = span.Length - 1;
-        if (closeIdx < 1 || span[closeIdx] != '}')
-        {
-            return jsonBody;
-        }
-
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(jsonBody);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return jsonBody;
-            }
-
-            bool hasOk = doc.RootElement.TryGetProperty("ok", out _);
-            bool hasDuration = doc.RootElement.TryGetProperty("duration_ms", out _);
-            if (hasOk && hasDuration)
-            {
-                return jsonBody;
-            }
-
-            var extra = new System.Text.StringBuilder(48);
-            bool hasProps = doc.RootElement.EnumerateObject().MoveNext();
-            if (!hasOk &&
-                doc.RootElement.TryGetProperty("status", out JsonElement statusEl) &&
-                statusEl.ValueKind == JsonValueKind.String)
-            {
-                bool isOk = string.Equals(statusEl.GetString(), "success", StringComparison.OrdinalIgnoreCase);
-                extra.Append(hasProps ? ",\"ok\":" : "\"ok\":").Append(isOk ? "true" : "false");
-                hasProps = true;
-            }
-
-            if (!hasDuration)
-            {
-                double rounded = Math.Round(durationMs, 2);
-                extra.Append(hasProps ? ",\"duration_ms\":" : "\"duration_ms\":").Append(rounded.ToString(CultureInfo.InvariantCulture));
-            }
-
-            return extra.Length == 0
-                ? jsonBody
-                : string.Concat(span[..closeIdx], extra.ToString(), "}");
-        }
-        catch (JsonException ex)
-        {
-            Trace.TraceWarning("Skipped duration_ms stamping on non-JSON response payload: {0}", ex.Message);
-            return jsonBody;
-        }
-    }
+    private static string StampDurationAndNormalizeJson(string jsonBody, double durationMs) =>
+        GatewayProtocol.StampDurationAndNormalizeJson(jsonBody, durationMs);
 
     private async Task<(int StatusCode, string ResponseBody)> HandleExecuteAsync(string body)
     {
@@ -518,16 +470,69 @@ public sealed class RequestRouter
         return envelope.ToJsonString();
     }
 
-    private static T DeserializeOrThrow<T>(JsonElement bodyEl) where T : class
+    private static T DeserializeBodyOrThrow<T>(string body) where T : class
     {
-        try
+        if (!GatewayProtocol.TryDeserializeJsonObject<T>(body, out T? result, out string? errorCode, out string? errorMessage) ||
+            result is null)
         {
-            return bodyEl.Deserialize<T>()
-                ?? throw new AcadGatewayException("bad_request", "Empty or invalid JSON body.");
+            throw new AcadGatewayException(
+                errorCode ?? "bad_request",
+                errorMessage ?? "Empty or invalid JSON body.");
         }
-        catch (JsonException)
+
+        return result;
+    }
+
+    private static void ParseContextListQuery(
+        IReadOnlyDictionary<string, string> query,
+        out int? limit,
+        out int? offset,
+        out bool spillToFile)
+    {
+        limit = null;
+        offset = null;
+        spillToFile = false;
+
+        if (query.TryGetValue("limit", out string? rawLimit) && !string.IsNullOrWhiteSpace(rawLimit))
         {
-            throw new AcadGatewayException("bad_json", "Invalid field types in JSON request body.");
+            if (!int.TryParse(rawLimit.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedLimit) ||
+                parsedLimit < 1 ||
+                parsedLimit > SecurityPolicy.MaxQueryLimit)
+            {
+                throw new AcadGatewayException(
+                    "bad_query",
+                    $"Query parameter 'limit' must be an integer between 1 and {SecurityPolicy.MaxQueryLimit}.");
+            }
+
+            limit = parsedLimit;
+        }
+
+        if (query.TryGetValue("offset", out string? rawOffset) && !string.IsNullOrWhiteSpace(rawOffset))
+        {
+            if (!int.TryParse(rawOffset.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedOffset) ||
+                parsedOffset < 0)
+            {
+                throw new AcadGatewayException("bad_query", "Query parameter 'offset' must be an integer >= 0.");
+            }
+
+            offset = parsedOffset;
+        }
+
+        if (query.TryGetValue("spill_to_file", out string? rawSpill) && !string.IsNullOrWhiteSpace(rawSpill))
+        {
+            string trimmed = rawSpill.Trim();
+            if (string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                spillToFile = true;
+            }
+            else if (string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+            {
+                spillToFile = false;
+            }
+            else
+            {
+                throw new AcadGatewayException("bad_query", "Query parameter 'spill_to_file' must be 'true' or 'false'.");
+            }
         }
     }
 

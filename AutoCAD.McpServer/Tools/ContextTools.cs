@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
@@ -44,21 +45,31 @@ public sealed class ContextTools
     public async Task<string> GetEntities() => await _gatewayClient.GetContextAsync("context/entities");
 
     /// <summary>
-    /// Retrieves the complete list of drawing layers with their states (locked, frozen, off) and ACI color code.
+    /// Retrieves drawing layers with their states (locked, frozen, off) and ACI color code,
+    /// supporting optional pagination and spill-to-disk handoff.
     /// </summary>
-    /// <returns>Asynchronous task returning the layer list.</returns>
+    /// <param name="limit">Optional maximum number of layers to return (1..500).</param>
+    /// <param name="offset">Optional zero-based offset into the layer list.</param>
+    /// <param name="spillToFile">When true, writes the JSON array to disk and returns file_path.</param>
+    /// <returns>Asynchronous task returning the layer list or spilled file reference.</returns>
     [McpServerTool(Name = "get_layers")]
     [ToolExposure(Core = true)]
-    [Description("Retrieve the complete list of drawing layers with their states (locked, frozen, off) and ACI color code.")]
-    public async Task<string> GetLayers() => await _gatewayClient.GetContextAsync("context/layers");
+    [Description("Retrieve drawing layers with their states (locked, frozen, off) and ACI color code. Supports optional limit, offset, and spillToFile.")]
+    public Task<string> GetLayers(int? limit = null, int? offset = null, bool spillToFile = false) =>
+        GetContextListAsync("context/layers", limit, offset, spillToFile);
 
     /// <summary>
-    /// Lists all text entities (DBText and MText) in the drawing with content, exact coordinates, and layer.
+    /// Lists text entities (DBText and MText) in the drawing with content, exact coordinates, and layer,
+    /// supporting optional pagination and spill-to-disk handoff.
     /// </summary>
-    /// <returns>Asynchronous task returning text entities and their locations.</returns>
+    /// <param name="limit">Optional maximum number of text entities to return (1..500).</param>
+    /// <param name="offset">Optional zero-based offset into the text entity list.</param>
+    /// <param name="spillToFile">When true, writes the JSON array to disk and returns file_path.</param>
+    /// <returns>Asynchronous task returning text entities or spilled file reference.</returns>
     [McpServerTool(Name = "get_texts")]
-    [Description("List all text entities (DBText and MText) in the drawing with content, exact (X, Y) coordinates, and layer.")]
-    public async Task<string> GetTexts() => await _gatewayClient.GetContextAsync("context/texts");
+    [Description("List text entities (DBText and MText) in the drawing with content, exact (X, Y) coordinates, and layer. Supports optional limit, offset, and spillToFile.")]
+    public Task<string> GetTexts(int? limit = null, int? offset = null, bool spillToFile = false) =>
+        GetContextListAsync("context/texts", limit, offset, spillToFile);
 
     /// <summary>
     /// Retrieves minimum (X, Y) and maximum (X, Y) bounding coordinates of the active drawing (Extmin and Extmax).
@@ -100,8 +111,9 @@ public sealed class ContextTools
     /// <returns>Asynchronous task returning drawing layer JSON.</returns>
     [McpServerTool(Name = "read_layers")]
     [ToolExposure(AliasOf = "get_layers")]
-    [Description("Alias for get_layers: Retrieve the complete list of drawing layers with their states.")]
-    public async Task<string> ReadLayers() => await GetLayers();
+    [Description("Alias for get_layers: Retrieve drawing layers with their states, optional pagination, or file spill.")]
+    public Task<string> ReadLayers(int? limit = null, int? offset = null, bool spillToFile = false) =>
+        GetLayers(limit, offset, spillToFile);
 
     /// <summary>Alias for get_entities.</summary>
     /// <returns>Asynchronous task returning ModelSpace entity counts JSON.</returns>
@@ -114,8 +126,9 @@ public sealed class ContextTools
     /// <returns>Asynchronous task returning extracted text entities JSON.</returns>
     [McpServerTool(Name = "read_texts")]
     [ToolExposure(AliasOf = "get_texts")]
-    [Description("Alias for get_texts: List all text entities in the drawing with coordinates.")]
-    public async Task<string> ReadTexts() => await GetTexts();
+    [Description("Alias for get_texts: List text entities in the drawing with optional pagination or file spill.")]
+    public Task<string> ReadTexts(int? limit = null, int? offset = null, bool spillToFile = false) =>
+        GetTexts(limit, offset, spillToFile);
 
     /// <summary>Alias for get_selection_count.</summary>
     /// <returns>Asynchronous task returning selection count JSON.</returns>
@@ -152,4 +165,36 @@ public sealed class ContextTools
     [Description("Retrieve AI agent operational rules, unit conventions, and undo/Edit Guard guidance from the Gateway (GET /_guide).")]
     public async Task<string> GetGatewayGuide() =>
         await _gatewayClient.GetContextAsync(GatewayProtocol.GuideRoute);
+
+    private Task<string> GetContextListAsync(string route, int? limit, int? offset, bool spillToFile)
+    {
+        if (limit.HasValue && (limit.Value < 1 || limit.Value > SecurityPolicy.MaxQueryLimit))
+        {
+            return Task.FromResult(CadFormat.Error($"'limit' must be between 1 and {SecurityPolicy.MaxQueryLimit}."));
+        }
+
+        if (offset.HasValue && offset.Value < 0)
+        {
+            return Task.FromResult(CadFormat.Error("'offset' must be >= 0."));
+        }
+
+        var queryParts = new List<string>(3);
+        if (limit.HasValue)
+        {
+            queryParts.Add($"limit={limit.Value}");
+        }
+
+        if (offset.HasValue)
+        {
+            queryParts.Add($"offset={offset.Value}");
+        }
+
+        if (spillToFile)
+        {
+            queryParts.Add("spill_to_file=true");
+        }
+
+        string endpoint = queryParts.Count == 0 ? route : $"{route}?{string.Join('&', queryParts)}";
+        return _gatewayClient.GetContextAsync(endpoint);
+    }
 }

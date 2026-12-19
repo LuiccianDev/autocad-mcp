@@ -18,15 +18,61 @@ public static class EntityService
     /// <param name="body">JSON specification with entity <c>type</c>, geometry coordinates, and layer/color metadata.</param>
     /// <returns>Serialized JSON confirmation including created handle and document revision.</returns>
     /// <exception cref="AcadGatewayException">Thrown when geometry parameters, symbol names, or Edit Guard state are invalid.</exception>
-    public static Task<string> CreateAsync(string body) =>
-        DatabaseHelpers.WriteEnvelopeAsync(body, (ctx, root) => new
+    public static async Task<string> CreateAsync(string body)
+    {
+        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        string? entityType = DatabaseHelpers.GetStringOpt(root, "type");
+        string normalizedType = (entityType ?? string.Empty).Trim().ToLowerInvariant();
+        IReadOnlyList<CoordinateFileParser.PolylineVertex>? preParsedPolylineVertices = null;
+
+        if (normalizedType is "polyline" or "lwpolyline")
         {
-            status = "success",
-            ok = true,
-            handle = CreateEntityInTransaction(ctx.Db, ctx.Tr, root, DatabaseHelpers.GetStringOpt(root, "type")),
-            document = ctx.Doc.Name,
-            revision = ctx.Session.Revision,
-        });
+            bool hasInlinePoints = root.TryGetProperty("points", out JsonElement ptsProp) &&
+                ptsProp.ValueKind != JsonValueKind.Null;
+            string? filePath = DatabaseHelpers.GetStringOpt(root, "file_path");
+            bool hasFilePath = !string.IsNullOrWhiteSpace(filePath);
+
+            if (hasInlinePoints == hasFilePath)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    "Polyline requires either inline 'points' or 'file_path', not both or neither.");
+            }
+
+            if (hasFilePath)
+            {
+                try
+                {
+                    preParsedPolylineVertices = await Task.Run(
+                        () => CoordinateFileParser.Parse2DFile(filePath, minPoints: 2, allowBulge: true)).ConfigureAwait(false);
+                }
+                catch (CoordinateFileException ex)
+                {
+                    throw new AcadGatewayException(ex.Code, ex.Message);
+                }
+            }
+        }
+
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return await Acad.Write(
+            ctx => JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle = EntityBuilder.CreateEntityInTransaction(
+                    ctx.Db,
+                    ctx.Tr,
+                    root,
+                    entityType,
+                    preParsedPolylineVertices: preParsedPolylineVertices),
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions),
+            documentName: documentName,
+            expectedRevision: expectedRevision).ConfigureAwait(false);
+    }
 
     /// <summary>Modifies properties or coordinates of an existing entity identified by hexadecimal handle.</summary>
     /// <param name="body">JSON payload containing <c>handle</c> and updated entity fields.</param>
