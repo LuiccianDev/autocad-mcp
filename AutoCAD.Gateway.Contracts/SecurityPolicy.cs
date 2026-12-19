@@ -142,6 +142,57 @@ public static class SecurityPolicy
         '\\', '/', '<', '>', '?', '"', ':', ';', '*', '|', ',', '=', '`'
     ];
 
+    /// <summary>
+    /// Evaluates a safe-by-default Gateway environment flag that remains enabled unless
+    /// explicitly opted out with <c>"0"</c>.
+    /// </summary>
+    public static bool IsEnabledByDefault(string? rawValue) =>
+        !string.Equals(rawValue?.Trim(), "0", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Evaluates an opt-in Gateway environment flag that is disabled unless
+    /// explicitly enabled with <c>"1"</c>.
+    /// </summary>
+    public static bool IsOptInEnabled(string? rawValue) =>
+        string.Equals(rawValue?.Trim(), "1", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Returns true when a raw <c>/execute</c> command script contains a leading command token
+    /// targeting a Gateway control command (<c>AI_*</c>) after stripping whitespace, <c>_</c>,
+    /// <c>.</c>, <c>-</c>, <c>'</c>, and <c>\x03</c>.
+    /// </summary>
+    public static bool IsBlockedExecuteCommand(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return false;
+        }
+
+        string[] segments = command.Split(['\r', '\n', '\x03', ';'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string segment in segments)
+        {
+            ReadOnlySpan<char> span = segment.AsSpan().Trim();
+            if (span.IsEmpty)
+            {
+                continue;
+            }
+
+            int end = 0;
+            while (end < span.Length && !char.IsWhiteSpace(span[end]))
+            {
+                end++;
+            }
+
+            ReadOnlySpan<char> token = span[..end].TrimStart(['_', '.', '-', '\'', '\x03']);
+            if (token.StartsWith("AI_", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Returns true when <paramref name="name"/> is a security-sensitive AutoCAD system variable.</summary>
     /// <param name="name">System variable name.</param>
     public static bool IsBlockedSystemVariable(string? name)

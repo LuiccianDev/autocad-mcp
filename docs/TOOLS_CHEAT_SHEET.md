@@ -50,7 +50,7 @@ This document serves as an actionable cheat sheet and decision guide for develop
 ### Workflow 1: Clean Drawing Initialization & Native Drafting
 ```mermaid
 flowchart LR
-    A["new_drawing / allow_edit_document"] --> B["configure_drawing_units\n(INSUNITS=4 Meters)"]
+    A["new_drawing / AI_ALLOW_EDIT (AutoCAD console)"] --> B["configure_drawing_units\n(INSUNITS=4 Meters)"]
     B --> C["create_layer\n(ARQ-WALLS, color_aci, linetype)"]
     C --> D["draw_batch_geometry / execute_native_batch\n(Atomic ObjectARX transaction)"]
     D --> E["zoom_extents"]
@@ -97,5 +97,5 @@ flowchart LR
    Set `AUTOCAD_MCP_TOOL_MODE=compound` to expose 10 domain routers (`autocad_context` through `autocad_execution`) and inspect schemas on demand with `action="help"`.
 3. **Leverage Local Analytical Tools First:**
    Call `measure_distance` and `calculate_polygon_area` before mutating CAD geometry; both run locally with zero Gateway roundtrips.
-4. **Respect Edit Guard & Revisions:**
-   If a mutation returns `edit_guard_blocked`, authorize the drawing with `allow_edit_document` or create a fresh sheet with `new_drawing`. If `revision_conflict` occurs, re-query handles via `query_entities`.
+4. **Respect Edit Guard, Restricted Mode & Revisions:**
+   Edit Guard and Restricted Mode are enabled by default. If a mutation returns `edit_guard`, ask the AutoCAD operator to run `AI_ALLOW_EDIT` in the AutoCAD command line or create a fresh sheet with `new_drawing`. If `/execute` or `/lisp/*` returns `restricted_mode`, the operator can opt out with `AI_RESTRICTED_MODE` or `AUTOCAD_GATEWAY_RESTRICTED_MODE=0`. If `revision_conflict` occurs, re-query handles via `query_entities`.

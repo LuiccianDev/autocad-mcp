@@ -404,7 +404,7 @@ public sealed class RequestRouter
             return ErrorResult(
                 403,
                 "restricted_mode",
-                "Raw CLI execution (/execute) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+                "Raw CLI execution (/execute) is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.");
         }
 
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
@@ -418,6 +418,14 @@ public sealed class RequestRouter
         if (command.Contains('\0'))
         {
             return ErrorResult(400, "bad_argument", "'command' cannot contain NUL characters.");
+        }
+
+        if (SecurityPolicy.IsBlockedExecuteCommand(command))
+        {
+            return ErrorResult(
+                403,
+                "blocked_command",
+                "Gateway control commands (AI_*) cannot be executed over HTTP /execute.");
         }
 
         await Acad.RunOnDocumentAsync((doc, session) =>
@@ -435,7 +443,7 @@ public sealed class RequestRouter
         ExecuteLispRequestAsync(
             body,
             "/lisp/eval",
-            "Unrestricted AutoLISP evaluation (/lisp/eval) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.",
+            "Unrestricted AutoLISP evaluation (/lisp/eval) is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.",
             GatewayProtocol.DefaultLispTimeoutMs,
             static (root, timeoutMs) =>
             {
@@ -453,7 +461,7 @@ public sealed class RequestRouter
         ExecuteLispRequestAsync(
             body,
             "/lisp/load",
-            "External AutoLISP loading (/lisp/load) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.",
+            "External AutoLISP loading (/lisp/load) is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.",
             GatewayProtocol.DefaultLispLoadTimeoutMs,
             static (root, timeoutMs) =>
             {

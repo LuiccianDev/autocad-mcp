@@ -38,7 +38,7 @@ The project operates through complementary components designed to work **togethe
    - Runs inside `acad.exe` after loading via `NETLOAD` (or Autoloader `.bundle`) and starting with `AI_START_SERVER`.
    - Output assembly: `AutoCAD.Gateway\bin\Release\net10.0-windows\AutoCAD.Gateway.dll`.
    - Exposes REST endpoints on loopback `http://127.0.0.1:<port>/` (`TcpListener`) and publishes `{pid}.json` for zero-config auto-discovery.
-   - Protected by constant-time `X-Gateway-Token` authentication (`HttpRequestGuard`).
+   - Protected by constant-time `X-Gateway-Token` authentication (`HttpRequestGuard`), safe-by-default **Edit Guard** (`AUTOCAD_GATEWAY_EDIT_GUARD=0` to opt out; console-only `AI_ALLOW_EDIT` unlock per drawing or `AI_EDIT_GUARD` toggle), and **Restricted Mode** (`AUTOCAD_GATEWAY_RESTRICTED_MODE=0` or `AI_RESTRICTED_MODE` to allow `/execute`, `/lisp/eval`, `/lisp/load`; `/execute` always blocks `AI_*` Gateway commands and `LispBridge` omits `(vl-load-com)` unless `AUTOCAD_GATEWAY_ALLOW_LISP_COM=1`).
    - Dispatches UI-thread database work via `Acad.Read`, `Acad.Write`, `Acad.RunOnDocumentAsync`, and `Application.Idle` (`ConcurrentQueue<string>`).
 
 2. **AutoCAD.McpPython (Python FastMCP) / AutoCAD.McpServer (.NET 10 STDIO MCP Server):**

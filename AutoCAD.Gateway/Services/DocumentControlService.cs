@@ -80,21 +80,28 @@ public static class DocumentControlService
         }, GatewayProtocol.WireJsonOptions);
     }
 
-    /// <summary>Marks an existing open document as managed so mutations succeed when Edit Guard is active.</summary>
+    /// <summary>
+    /// Revokes Edit Guard management on an open document over HTTP (<c>allow=false</c>).
+    /// Unlocking a drawing (<c>allow=true</c>) is restricted to the local AutoCAD console command <c>AI_ALLOW_EDIT</c>.
+    /// </summary>
     public static Task<string> AllowEditDocumentAsync(string body)
     {
         JsonElement root = string.IsNullOrWhiteSpace(body) ? default : DatabaseHelpers.ParseJsonObject(body);
         string? documentName = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetStringOpt(root, "document") : null;
         bool allow = root.ValueKind == JsonValueKind.Object ? (DatabaseHelpers.GetBoolOpt(root, "allow") ?? true) : true;
 
+        if (allow)
+        {
+            throw new AcadGatewayException(
+                "edit_guard_console_only",
+                "Enabling Edit Guard write access over HTTP is disabled. Run AI_ALLOW_EDIT in AutoCAD or create a new drawing with new_drawing.");
+        }
+
         return MainThread.InvokeAsync(() =>
         {
             Document doc = Acad.ResolveDocument(documentName);
-            DocumentSession session = DocumentSessionManager.GetOrCreate(doc, markManaged: allow);
-            if (!allow)
-            {
-                session.IsManaged = false;
-            }
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc, markManaged: false);
+            session.IsManaged = false;
 
             return JsonSerializer.Serialize(new
             {
@@ -260,7 +267,7 @@ public static class DocumentControlService
             {
                 throw new AcadGatewayException(
                     "edit_guard",
-                    $"Drawing '{doc.Name}' is protected by Edit Guard. Call allow_edit_document before closing via automation.");
+                    $"Drawing '{doc.Name}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD before closing via automation, or create a new drawing with new_drawing.");
             }
 
             Acad.EnsureQuiescent(doc);
@@ -571,7 +578,7 @@ public static class DocumentControlService
                 {
                     throw new AcadGatewayException(
                         "edit_guard",
-                        $"Drawing '{prevDocName}' is protected by Edit Guard. Call allow_edit_document or save to a new 'file_path'.");
+                        $"Drawing '{prevDocName}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD, save to a new 'file_path', or create a new drawing with new_drawing.");
                 }
 
                 if (doc.IsReadOnly)
@@ -604,7 +611,7 @@ public static class DocumentControlService
             {
                 throw new AcadGatewayException(
                     "edit_guard",
-                    $"Overwriting '{targetPath}' from an unmanaged drawing requires allow_edit_document.");
+                    $"Overwriting '{targetPath}' from an unmanaged drawing is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD or create a new drawing with new_drawing.");
             }
 
             // Defer directory creation until every document, Edit Guard, revision, and overwrite check succeeds.

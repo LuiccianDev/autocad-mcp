@@ -30,6 +30,7 @@ internal static class Program
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
         Run("Security audit regressions: Fetch Metadata, loopback URLs, device names, sysvar prefixes, oversized discovery files", TestSecurityAuditRegressions);
+        Run("Safe defaults, console-only Edit Guard unlock, AI_* command filter, and opt-in vl-load-com", TestSafeDefaultsAndConsoleGuard);
         await RunAsync("HttpWireCodec reads buffered heads, catches truncated/invalid UTF-8, detects 431, and drains refusals", TestHttpWireCodecAsync);
         await ToolModeTests.RunAllAsync(Run, RunAsync);
         await OutputProtocolTests.RunAllAsync(Run, RunAsync);
@@ -632,6 +633,53 @@ internal static class Program
                 Directory.Delete(dir, recursive: true);
             }
         }
+    }
+
+    private static void TestSafeDefaultsAndConsoleGuard()
+    {
+        // 1. Safe-by-default environment flags remain enabled unless explicitly set to "0"
+        AssertTrue(SecurityPolicy.IsEnabledByDefault(null), "Null env var defaults to enabled");
+        AssertTrue(SecurityPolicy.IsEnabledByDefault(string.Empty), "Empty env var defaults to enabled");
+        AssertTrue(SecurityPolicy.IsEnabledByDefault("1"), "Explicit 1 stays enabled");
+        AssertTrue(SecurityPolicy.IsEnabledByDefault("false"), "Non-zero string stays enabled");
+        AssertTrue(!SecurityPolicy.IsEnabledByDefault("0"), "Explicit 0 opts out");
+        AssertTrue(!SecurityPolicy.IsEnabledByDefault(" 0 "), "Trimmed 0 opts out");
+
+        // 2. Opt-in environment flags remain disabled unless explicitly set to "1"
+        AssertTrue(!SecurityPolicy.IsOptInEnabled(null), "Null opt-in env var defaults to disabled");
+        AssertTrue(!SecurityPolicy.IsOptInEnabled("0"), "0 opt-in env var disabled");
+        AssertTrue(!SecurityPolicy.IsOptInEnabled("true"), "Non-1 opt-in env var disabled");
+        AssertTrue(SecurityPolicy.IsOptInEnabled("1"), "Explicit 1 opt-in enabled");
+        AssertTrue(SecurityPolicy.IsOptInEnabled(" 1 "), "Trimmed 1 opt-in enabled");
+
+        // 3. New 403 error code mappings
+        AssertEqual(403, GatewayProtocol.MapErrorCodeToHttpStatus("edit_guard_console_only"), "edit_guard_console_only maps to 403");
+        AssertEqual(403, GatewayProtocol.MapErrorCodeToHttpStatus("blocked_command"), "blocked_command maps to 403");
+
+        // 4. Execute command filter blocks AI_* Gateway control commands regardless of prefixes or newlines
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("AI_EDIT_GUARD"), "Bare AI_EDIT_GUARD blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_AI_EDIT_GUARD"), "Underscore-prefixed _AI_EDIT_GUARD blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("\nAI_RESTRICTED_MODE\n"), "Newline-prefixed AI_RESTRICTED_MODE blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("  \x03\x03_.-ai_allow_edit\n"), "Mixed prefix/case/cancel ai_allow_edit blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_.ZOOM\nE\nAI_EDIT_GUARD\n"), "Chained AI_EDIT_GUARD after ZOOM blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_.REGEN;AI_START_SERVER"), "Semicolon-chained AI_START_SERVER blocked");
+        AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.ZOOM\nE\n"), "Normal ZOOM command allowed");
+        AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.-LAYER\n_M\nWALLS\n\n"), "Normal LAYER command allowed");
+        AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.LINE 0,0 10,10 \n"), "Normal LINE command allowed");
+
+        // 5. LispBridge dispatch expression omits (vl-load-com) by default and passes syntax validation
+        string defaultDispatch = LispSyntax.BuildDispatchExpression("amcp1234", allowLispCom: false);
+        AssertTrue(!defaultDispatch.Contains("vl-load-com", StringComparison.OrdinalIgnoreCase), "Default LISP dispatch omits vl-load-com");
+        AssertTrue(LispSyntax.Validate(defaultDispatch) is null, "Default LISP dispatch is syntactically balanced");
+
+        string comDispatch = LispSyntax.BuildDispatchExpression("amcp1234", allowLispCom: true);
+        AssertTrue(comDispatch.Contains("(vl-load-com)", StringComparison.Ordinal), "Opt-in LISP dispatch includes (vl-load-com)");
+        AssertTrue(LispSyntax.Validate(comDispatch) is null, "Opt-in LISP dispatch is syntactically balanced");
+
+        // 6. Agent guide directs callers to AI_ALLOW_EDIT rather than allow_edit_document
+        string guide = GatewayToolCatalog.BuildAgentGuideText();
+        AssertTrue(guide.Contains("AI_ALLOW_EDIT", StringComparison.Ordinal), "Agent guide mentions AI_ALLOW_EDIT");
+        AssertTrue(!guide.Contains("Call allow_edit_document", StringComparison.Ordinal), "Agent guide does not coach allow_edit_document");
     }
 
     private static byte[] ConcatBytes(this byte[] first, byte[] second)

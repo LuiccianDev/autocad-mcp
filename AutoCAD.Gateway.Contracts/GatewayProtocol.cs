@@ -54,7 +54,7 @@ public static class GatewayProtocol
     public static int MapErrorCodeToHttpStatus(string? code) => code switch
     {
         "bad_argument" or "bad_handle" or "bad_json" or "bad_query" or "bad_request" or "bad_utf8" or "invalid_path" => 400,
-        "edit_guard" or "forbidden" or "restricted_mode" => 403,
+        "edit_guard" or "edit_guard_console_only" or "blocked_command" or "forbidden" or "restricted_mode" => 403,
         "not_found" => 404,
         "busy" or "read_only" or "no_document" or "ambiguous_document" or "revision_conflict" or "already_running" or "already_exists" or "layer_in_use" or "unsaved_changes" or "autocad_error" or "civil_unavailable" => 409,
         "lisp_error" => 422,

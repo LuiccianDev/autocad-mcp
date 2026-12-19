@@ -50,12 +50,14 @@ The output assembly is located at `AutoCAD.Gateway\bin\Release\net10.0-windows\A
    ```
    Available Gateway commands in AutoCAD:
    ```text
-   - AI_START_SERVER   : Starts the loopback Gateway server.
-   - AI_STOP_SERVER    : Stops the loopback Gateway server.
-   - AI_SHOW_CONFIG    : Displays server status and masked token.
-   - AI_SET_TOKEN      : Sets security token dynamically in memory.
-   - AI_GENERATE_TOKEN : Generates a new cryptographic session token.
-   - AI_EDIT_GUARD     : Toggles Edit Guard protection on existing DWGs.
+   - AI_START_SERVER    : Starts the loopback Gateway server.
+   - AI_STOP_SERVER     : Stops the loopback Gateway server.
+   - AI_SHOW_CONFIG     : Displays server status, masked token, and safety flags.
+   - AI_SET_TOKEN       : Sets security token dynamically in memory.
+   - AI_GENERATE_TOKEN  : Generates a new cryptographic session token.
+   - AI_ALLOW_EDIT      : Unlocks the active drawing for Gateway edits under Edit Guard.
+   - AI_EDIT_GUARD      : Toggles Edit Guard protection on existing DWGs (enabled by default).
+   - AI_RESTRICTED_MODE : Toggles Restricted Mode for /execute and /lisp/* (enabled by default).
    ```
    *(When started, `HttpGatewayServer` listens on `http://127.0.0.1:<port>/` with an ephemeral cryptographic session token and writes `{pid}.json` for client auto-discovery).*
 6. Or stage an Autodesk Autoloader `.bundle` (verified via SHA-256) so AutoCAD loads the Gateway automatically:

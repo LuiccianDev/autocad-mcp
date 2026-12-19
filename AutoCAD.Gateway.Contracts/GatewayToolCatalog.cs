@@ -143,7 +143,7 @@ public static class GatewayToolCatalog
         // Document Session & System Variables
         new("list_documents", "documents", "List all open AutoCAD MDI drawings with session IDs, revisions, and Edit Guard flags.", "GET", GatewayRoutes.Documents, false, UndoKind.None, false),
         new("cancel_command", "documents", "Send Ctrl+C cancellation sequence and report updated command-line state.", "POST", GatewayRoutes.SessionCancel, true, UndoKind.NotUndoable, false),
-        new("allow_edit_document", "documents", "Authorize or revoke Edit Guard management status on an existing open drawing.", "POST", GatewayRoutes.SessionAllowEdit, true, UndoKind.NotUndoable, false),
+        new("allow_edit_document", "documents", "Revoke Edit Guard management status on an open drawing (allow=false). Unlocking requires AI_ALLOW_EDIT in AutoCAD.", "POST", GatewayRoutes.SessionAllowEdit, true, UndoKind.NotUndoable, false),
         new("regen_all", "documents", "Regenerate all viewports in the active drawing synchronously.", "POST", GatewayRoutes.SessionRegen, true, UndoKind.NotUndoable, false),
         new("new_drawing", "documents", "Create a new drawing (optionally from a .dwt template) marked as Gateway-managed.", "POST", GatewayRoutes.DocumentsNew, true, UndoKind.NotUndoable, false),
         new("open_drawing", "documents", "Open an existing local .dwg drawing file and focus it without bypassing Edit Guard.", "POST", GatewayRoutes.DocumentsOpen, true, UndoKind.NotUndoable, false),
@@ -173,7 +173,7 @@ public static class GatewayToolCatalog
         """
         AutoCAD AI Gateway Agent Working Rules:
         1. Units & Precision: Work in metric meters (INSUNITS=4, MEASUREMENT=1). Always pass finite coordinates.
-        2. Edit Guard Safety: Existing drawings opened by the user may be protected when Edit Guard is active. Call allow_edit_document or create a fresh sheet with new_drawing before mutating.
+        2. Edit Guard Safety: Existing drawings opened by the user are protected by Edit Guard by default. Run AI_ALLOW_EDIT in the AutoCAD command line or create a fresh sheet with new_drawing before mutating.
         3. Prefer Native Transactions: Use POST /batch, POST /entities/*, POST /drafting/*, and POST /blocks/* rather than command-line strings so mutations commit in a single Ctrl+Z undo step with exact handles.
         4. Paginated Queries & Optimistic Concurrency: Use POST /entities/query with filters (types, layers, bbox) and next_cursor. Re-query when a mutation or cursor check returns error code revision_conflict.
         5. Undo Honesty: single-step operations commit in one Ctrl+Z transaction; multi-step factories (/civil/*/create) span multiple internal transactions; tool-defined calls (/execute, /lisp/eval) depend on supplied code; session, sysvar, screenshot, and PDF plot operations are not-undoable.
