@@ -8,7 +8,7 @@ on:
       target_env:
         description: 'Target repository'
         required: true
-        default: 'pypi'
+        default: 'testpypi'
         type: choice
         options:
           - pypi
@@ -37,9 +37,14 @@ jobs:
 
       - name: Verify Package Tests & Tag Parity
         env:
+          TARGET_ENV: ${{ github.event.inputs.target_env || 'pypi' }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          if [ "$TARGET_ENV" = "pypi" ] && [ "$REF_TYPE" != "tag" ]; then
+            echo "ERROR: Production PyPI publishing requires a tag ref (got ref_type=$REF_TYPE, ref_name=$REF_NAME)" >&2
+            exit 1
+          fi
           if [ "$REF_TYPE" = "tag" ]; then
             tag_ver="${REF_NAME#v}"
             pkg_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("AutoCAD.McpPython/pyproject.toml","rb"))["project"]["version"])')
@@ -59,7 +64,7 @@ jobs:
           subject-path: "AutoCAD.McpPython/dist/*"
 
       - name: Publish to PyPI (Production)
-        if: ${{ (github.event.inputs.target_env || 'pypi') == 'pypi' }}
+        if: ${{ (github.event.inputs.target_env || 'pypi') == 'pypi' && github.ref_type == 'tag' }}
         run: uv publish --directory AutoCAD.McpPython
 
       - name: Publish to TestPyPI
