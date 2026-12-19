@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 from urllib.parse import quote
 
 from autocad_mcp import runtime
-from autocad_mcp.policy import error_json, is_blocked_sysvar, validate_local_file_path
+from autocad_mcp.cad_math import is_valid_symbol_name
+from autocad_mcp.policy import (
+    MAX_BATCH_OPERATIONS,
+    error_json,
+    is_blocked_sysvar,
+    parse_json_value,
+    parse_string_list_strict,
+    validate_local_file_path,
+)
 from autocad_mcp.tool_mode import catalog
 
 domain = catalog.domain("documents")
@@ -106,4 +115,63 @@ async def set_system_variable(name: str, value: str | int | float | bool, docume
     return await runtime.gateway.post_json(
         "sysvar",
         {"name": name.strip(), "value": value, "document": document},
+    )
+
+
+@domain.tool(name="get_system_variables_batch")
+async def get_system_variables_batch(names: list[str] | str) -> str:
+    """Read up to 500 AutoCAD system variables in one call (blocks security-sensitive variables)."""
+    name_list, names_err = parse_string_list_strict(names)
+    if names_err or not name_list:
+        return error_json(names_err or "'names' must contain between 1 and 500 system variable names.")
+    if len(name_list) > MAX_BATCH_OPERATIONS:
+        return error_json(f"'names' cannot exceed {MAX_BATCH_OPERATIONS} items (got {len(name_list)}).")
+
+    cleaned: list[str] = []
+    for raw_name in name_list:
+        trimmed = raw_name.strip()
+        if not is_valid_symbol_name(trimmed):
+            return error_json(f"Invalid system variable name '{raw_name}'.")
+        if is_blocked_sysvar(trimmed):
+            return error_json(f"Access to security-sensitive system variable '{trimmed}' is blocked.")
+        cleaned.append(trimmed)
+
+    return await runtime.gateway.post_json("sysvar/batch", {"names": cleaned})
+
+
+@domain.tool(name="set_system_variables_batch")
+async def set_system_variables_batch(
+    variables: dict[str, Any] | str,
+    reset_ucs: bool = False,
+    rollback_on_error: bool = True,
+    document: str | None = None,
+) -> str:
+    """Set up to 500 AutoCAD system variables in one call with optional UCS reset and atomic rollback on error."""
+    var_map, vars_err = parse_json_value(variables, dict, "variables")
+    if vars_err or not var_map:
+        return error_json(vars_err or "'variables' must be a non-empty JSON object of {name: value}.")
+    if len(var_map) > MAX_BATCH_OPERATIONS:
+        return error_json(f"'variables' cannot exceed {MAX_BATCH_OPERATIONS} items (got {len(var_map)}).")
+
+    cleaned: dict[str, Any] = {}
+    for raw_name, val in var_map.items():
+        if not isinstance(raw_name, str) or not is_valid_symbol_name(raw_name):
+            return error_json(f"Invalid system variable name '{raw_name}'.")
+        trimmed = raw_name.strip()
+        if is_blocked_sysvar(trimmed):
+            return error_json(f"Modifying security-sensitive system variable '{trimmed}' is blocked.")
+        if val is None:
+            return error_json(f"Value for system variable '{trimmed}' cannot be null.")
+        if isinstance(val, float) and not math.isfinite(val):
+            return error_json(f"Numeric value for system variable '{trimmed}' must be finite.")
+        cleaned[trimmed] = val
+
+    return await runtime.gateway.post_json(
+        "sysvar/batch",
+        {
+            "variables": cleaned,
+            "reset_ucs": bool(reset_ucs),
+            "rollback_on_error": bool(rollback_on_error),
+            "document": document,
+        },
     )

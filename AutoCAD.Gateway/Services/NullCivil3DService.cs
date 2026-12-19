@@ -62,4 +62,7 @@ public sealed class NullCivil3DService : ICivil3DService
         double leftWidth,
         double rightWidth,
         double step) => throw Unavailable();
+
+    /// <inheritdoc/>
+    public Task<string> QueryBatchAsync(string body) => throw Unavailable();
 }

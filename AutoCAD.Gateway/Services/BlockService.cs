@@ -252,6 +252,16 @@ public static class BlockService
         }, documentName: documentName);
     }
 
+    internal readonly record struct BlockAttributesReadResult(
+        string Handle,
+        string BlockName,
+        Dictionary<string, string> Attributes,
+        List<object> AttributeDetails);
+
+    internal readonly record struct BlockAttributesWriteResult(
+        string Handle,
+        List<string> UpdatedTags);
+
     /// <summary>Reads all attributes on a <see cref="BlockReference"/> identified by handle.</summary>
     /// <param name="handle">Hexadecimal DXF handle of the block reference.</param>
     /// <param name="documentName">Optional document path or basename.</param>
@@ -266,41 +276,155 @@ public static class BlockService
 
         return Acad.Read(ctx =>
         {
-            ObjectId id = Acad.ToObjectId(ctx.Db, handle);
-            if (ctx.Tr.GetObject(id, OpenMode.ForRead, false) is not BlockReference br)
-            {
-                throw new AcadGatewayException("bad_argument", $"Entity '{handle}' is not a BlockReference.");
-            }
-
-            var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var details = new List<object>();
-            foreach (ObjectId attId in br.AttributeCollection)
-            {
-                if (ctx.Tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att)
-                {
-                    attrs[att.Tag] = att.TextString ?? string.Empty;
-                    details.Add(new
-                    {
-                        tag = att.Tag,
-                        value = att.TextString ?? string.Empty,
-                        is_constant = att.IsConstant,
-                        invisible = att.Invisible,
-                    });
-                }
-            }
-
+            BlockAttributesReadResult res = ReadBlockAttributesInTransaction(ctx.Db, ctx.Tr, handle);
             return JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
-                handle = br.Handle.ToString(),
-                block_name = br.Name,
-                attributes = attrs,
-                attribute_details = details,
+                handle = res.Handle,
+                block_name = res.BlockName,
+                attributes = res.Attributes,
+                attribute_details = res.AttributeDetails,
                 document = ctx.Doc.Name,
                 revision = ctx.Session.Revision,
             }, GatewayProtocol.WireJsonOptions);
         }, documentName: documentName);
+    }
+
+    /// <summary>
+    /// Reads attributes for 1 to <see cref="SecurityPolicy.MaxBatchOperations"/> <see cref="BlockReference"/> handles
+    /// inside a single read-only <c>Acad.Read</c> transaction, returning ordered per-handle results.
+    /// </summary>
+    /// <param name="body">JSON payload containing <c>handles</c> array and optional <c>document</c>.</param>
+    /// <returns>Serialized JSON batch result with ordered per-handle attribute maps.</returns>
+    public static Task<string> GetBlockAttributesBatchAsync(string body)
+    {
+        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        if (!root.TryGetProperty("handles", out JsonElement handlesEl) || handlesEl.ValueKind != JsonValueKind.Array)
+        {
+            throw new AcadGatewayException("bad_argument", "'handles' must be an array of hexadecimal BlockReference handles.");
+        }
+
+        int count = handlesEl.GetArrayLength();
+        if (count == 0 || count > SecurityPolicy.MaxBatchOperations)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"'handles' must contain between 1 and {SecurityPolicy.MaxBatchOperations} items (got {count}).");
+        }
+
+        var requestedHandles = new List<string>(count);
+        foreach (JsonElement item in handlesEl.EnumerateArray())
+        {
+            requestedHandles.Add(item.ValueKind == JsonValueKind.String ? (item.GetString() ?? string.Empty).Trim() : string.Empty);
+        }
+
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+
+        return Acad.Read(ctx =>
+        {
+            var results = new List<object>(count);
+            int succeeded = 0;
+            int failed = 0;
+
+            for (int i = 0; i < requestedHandles.Count; i++)
+            {
+                string rawHandle = requestedHandles[i];
+                if (!SecurityPolicy.IsValidEntityHandle(rawHandle))
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = false,
+                        error_code = "bad_handle",
+                        error = $"'{rawHandle}' is not a valid hexadecimal handle.",
+                    });
+                    continue;
+                }
+
+                try
+                {
+                    BlockAttributesReadResult res = ReadBlockAttributesInTransaction(ctx.Db, ctx.Tr, rawHandle);
+                    succeeded++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = res.Handle,
+                        ok = true,
+                        block_name = res.BlockName,
+                        attributes = res.Attributes,
+                        attribute_details = res.AttributeDetails,
+                    });
+                }
+                catch (AcadGatewayException ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = false,
+                        error_code = ex.Code,
+                        error = ex.Message,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        index = i,
+                        handle = rawHandle,
+                        ok = false,
+                        error_code = "autocad_error",
+                        error = ex.Message,
+                    });
+                }
+            }
+
+            string status = failed == 0 ? "success" : (succeeded == 0 ? "error" : "partial_error");
+            return JsonSerializer.Serialize(new
+            {
+                status,
+                ok = failed == 0,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+                count,
+                succeeded,
+                failed,
+                results,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName);
+    }
+
+    internal static BlockAttributesReadResult ReadBlockAttributesInTransaction(Database db, Transaction tr, string handle)
+    {
+        ObjectId id = Acad.ToObjectId(db, handle);
+        if (tr.GetObject(id, OpenMode.ForRead, false) is not BlockReference br)
+        {
+            throw new AcadGatewayException("bad_argument", $"Entity '{handle}' is not a BlockReference.");
+        }
+
+        var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var details = new List<object>();
+        foreach (ObjectId attId in br.AttributeCollection)
+        {
+            if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att)
+            {
+                attrs[att.Tag] = att.TextString ?? string.Empty;
+                details.Add(new
+                {
+                    tag = att.Tag,
+                    value = att.TextString ?? string.Empty,
+                    is_constant = att.IsConstant,
+                    invisible = att.Invisible,
+                });
+            }
+        }
+
+        return new BlockAttributesReadResult(br.Handle.ToString(), br.Name, attrs, details);
     }
 
     /// <summary>Updates existing tag values on a <see cref="BlockReference"/> inside one <c>Acad.Write</c> transaction.</summary>
@@ -310,6 +434,26 @@ public static class BlockService
     public static Task<string> SetBlockAttributesAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return Acad.Write(ctx =>
+        {
+            BlockAttributesWriteResult res = SetBlockAttributesInTransaction(ctx.Db, ctx.Tr, root);
+            return JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle = res.Handle,
+                updated_tags = res.UpdatedTags,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions);
+        }, documentName: documentName, expectedRevision: expectedRevision);
+    }
+
+    internal static BlockAttributesWriteResult SetBlockAttributesInTransaction(Database db, Transaction tr, JsonElement root)
+    {
         string handle = DatabaseHelpers.GetRequiredString(root, "handle");
         if (!SecurityPolicy.IsValidEntityHandle(handle))
         {
@@ -327,49 +471,35 @@ public static class BlockService
             throw new AcadGatewayException("bad_argument", "'attributes' cannot be empty.");
         }
 
-        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
-        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
-
-        return Acad.Write(ctx =>
+        ObjectId id = Acad.ToObjectId(db, handle);
+        if (tr.GetObject(id, OpenMode.ForRead, false) is not BlockReference br)
         {
-            ObjectId id = Acad.ToObjectId(ctx.Db, handle);
-            if (ctx.Tr.GetObject(id, OpenMode.ForRead, false) is not BlockReference br)
+            throw new AcadGatewayException("bad_argument", $"Entity '{handle}' is not a BlockReference.");
+        }
+
+        var updatedTags = new List<string>();
+        var remaining = new HashSet<string>(updates.Keys, StringComparer.OrdinalIgnoreCase);
+
+        foreach (ObjectId attId in br.AttributeCollection)
+        {
+            if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRead &&
+                updates.TryGetValue(attRead.Tag, out string? newVal))
             {
-                throw new AcadGatewayException("bad_argument", $"Entity '{handle}' is not a BlockReference.");
+                var attWrite = (AttributeReference)tr.GetObject(attId, OpenMode.ForWrite);
+                attWrite.TextString = newVal;
+                updatedTags.Add(attWrite.Tag);
+                remaining.Remove(attWrite.Tag);
             }
+        }
 
-            var updatedTags = new List<string>();
-            var remaining = new HashSet<string>(updates.Keys, StringComparer.OrdinalIgnoreCase);
+        if (remaining.Count > 0)
+        {
+            throw new AcadGatewayException(
+                "not_found",
+                $"BlockReference '{handle}' does not contain attribute tag(s): {string.Join(", ", remaining)}.");
+        }
 
-            foreach (ObjectId attId in br.AttributeCollection)
-            {
-                if (ctx.Tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRead &&
-                    updates.TryGetValue(attRead.Tag, out string? newVal))
-                {
-                    var attWrite = (AttributeReference)ctx.Tr.GetObject(attId, OpenMode.ForWrite);
-                    attWrite.TextString = newVal;
-                    updatedTags.Add(attWrite.Tag);
-                    remaining.Remove(attWrite.Tag);
-                }
-            }
-
-            if (remaining.Count > 0)
-            {
-                throw new AcadGatewayException(
-                    "not_found",
-                    $"BlockReference '{handle}' does not contain attribute tag(s): {string.Join(", ", remaining)}.");
-            }
-
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                handle = br.Handle.ToString(),
-                updated_tags = updatedTags,
-                document = ctx.Doc.Name,
-                revision = ctx.Session.Revision,
-            }, GatewayProtocol.WireJsonOptions);
-        }, documentName: documentName, expectedRevision: expectedRevision);
+        return new BlockAttributesWriteResult(br.Handle.ToString(), updatedTags);
     }
 
     /// <summary>Lists external references (Xrefs) in the active drawing along with resolution status.</summary>

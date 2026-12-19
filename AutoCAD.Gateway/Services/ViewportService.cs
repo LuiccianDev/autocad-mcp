@@ -24,6 +24,18 @@ public static class ViewportService
         ["rendered"] = ShadePlotType.Rendered,
     };
 
+    internal readonly record struct ViewportCreationResult(
+        string Handle,
+        string Layout,
+        double Scale,
+        double CustomScale,
+        double[] ViewTarget,
+        double[] ViewDirection,
+        double TwistAngle,
+        string ShadePlot,
+        string? VisualStyle,
+        bool Locked);
+
     /// <summary>
     /// Creates a native PaperSpace <see cref="Viewport"/> entity with optional 3D DCS target, direction,
     /// visual style, shade plot, and immediate display regeneration.
@@ -31,6 +43,40 @@ public static class ViewportService
     public static Task<string> CreateViewportAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
+
+        return Acad.Write(ctx =>
+        {
+            ViewportCreationResult res = CreateViewportInTransaction(ctx.Doc, ctx.Db, ctx.Tr, root);
+            return JsonSerializer.Serialize(new
+            {
+                status = "success",
+                ok = true,
+                handle = res.Handle,
+                layout = res.Layout,
+                scale = res.Scale,
+                custom_scale = res.CustomScale,
+                view_target = res.ViewTarget,
+                view_direction = res.ViewDirection,
+                twist_angle = res.TwistAngle,
+                shade_plot = res.ShadePlot,
+                visual_style = res.VisualStyle,
+                locked = res.Locked,
+                document = ctx.Doc.Name,
+                revision = ctx.Session.Revision,
+            }, GatewayProtocol.WireJsonOptions);
+        }, requireIdle: true, expectedRevision: expectedRevision, documentName: documentName);
+    }
+
+    internal static ViewportCreationResult CreateViewportInTransaction(
+        Autodesk.AutoCAD.ApplicationServices.Document doc,
+        Database db,
+        Transaction tr,
+        JsonElement root,
+        string? fallbackLayer = null,
+        bool deferRegen = false)
+    {
         double width = DatabaseHelpers.GetRequiredFiniteDouble(root, "width");
         double height = DatabaseHelpers.GetRequiredFiniteDouble(root, "height");
         double scale = DatabaseHelpers.GetRequiredFiniteDouble(root, "scale");
@@ -58,91 +104,80 @@ public static class ViewportService
             ?? DatabaseHelpers.GetBoolOpt(root, "locked")
             ?? true;
         string? layoutName = DatabaseHelpers.GetStringOpt(root, "layout_name");
-        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
-        long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
-        return Acad.Write(ctx =>
+        bool isActiveDoc = ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument);
+        if (isActiveDoc)
         {
-            bool isActiveDoc = ReferenceEquals(ctx.Doc, AcApp.DocumentManager.MdiActiveDocument);
-            if (isActiveDoc)
+            // Keep MAXACTVP >= 64 persistent for the drawing so newly activated PaperSpace viewports remain rendered and plottable.
+            int maxActVp = Convert.ToInt32(AcApp.GetSystemVariable("MAXACTVP"), CultureInfo.InvariantCulture);
+            if (maxActVp < 64)
             {
-                // Keep MAXACTVP >= 64 persistent for the drawing so newly activated PaperSpace viewports remain rendered and plottable.
-                int maxActVp = Convert.ToInt32(AcApp.GetSystemVariable("MAXACTVP"), CultureInfo.InvariantCulture);
-                if (maxActVp < 64)
+                AcApp.SetSystemVariable("MAXACTVP", (short)64);
+            }
+        }
+
+        ObjectId spaceId = DatabaseHelpers.ResolvePaperSpaceId(db, tr, layoutName);
+        var paperSpace = (BlockTableRecord)tr.GetObject(spaceId, OpenMode.ForWrite);
+        string resolvedLayoutName = !paperSpace.LayoutId.IsNull
+            ? ((Layout)tr.GetObject(paperSpace.LayoutId, OpenMode.ForRead)).LayoutName
+            : (layoutName?.Trim() ?? "Layout");
+
+        ObjectId visualStyleId = ObjectId.Null;
+        string? resolvedVisualStyle = null;
+        if (!string.IsNullOrWhiteSpace(visualStyleName))
+        {
+            visualStyleId = ResolveVisualStyleId(db, tr, visualStyleName.Trim(), out resolvedVisualStyle);
+        }
+
+        Viewport vp = DatabaseHelpers.CreateAndAppend(
+            paperSpace,
+            tr,
+            db,
+            static () => new Viewport(),
+            v =>
+            {
+                v.CenterPoint = center;
+                v.Width = width;
+                v.Height = height;
+                // Setting ViewTarget + ViewDirection with ViewCenter at DCS origin centers 2D and 3D views cleanly.
+                v.ViewTarget = viewCenter3d;
+                v.ViewDirection = viewDir;
+                v.ViewCenter = Point2d.Origin;
+                v.TwistAngle = DatabaseHelpers.ToRadians(twistDeg);
+                v.CustomScale = customScale;
+                if (shadePlot.HasValue)
                 {
-                    AcApp.SetSystemVariable("MAXACTVP", (short)64);
+                    v.ShadePlot = shadePlot.Value;
                 }
-            }
 
-            ObjectId spaceId = DatabaseHelpers.ResolvePaperSpaceId(ctx.Db, ctx.Tr, layoutName);
-            var paperSpace = (BlockTableRecord)ctx.Tr.GetObject(spaceId, OpenMode.ForWrite);
-            string resolvedLayoutName = !paperSpace.LayoutId.IsNull
-                ? ((Layout)ctx.Tr.GetObject(paperSpace.LayoutId, OpenMode.ForRead)).LayoutName
-                : (layoutName?.Trim() ?? "Layout");
-
-            ObjectId visualStyleId = ObjectId.Null;
-            string? resolvedVisualStyle = null;
-            if (!string.IsNullOrWhiteSpace(visualStyleName))
-            {
-                visualStyleId = ResolveVisualStyleId(ctx.Db, ctx.Tr, visualStyleName.Trim(), out resolvedVisualStyle);
-            }
-
-            Viewport vp = DatabaseHelpers.CreateAndAppend(
-                paperSpace,
-                ctx.Tr,
-                ctx.Db,
-                static () => new Viewport(),
-                v =>
+                if (!visualStyleId.IsNull)
                 {
-                    v.CenterPoint = center;
-                    v.Width = width;
-                    v.Height = height;
-                    // Setting ViewTarget + ViewDirection with ViewCenter at DCS origin centers 2D and 3D views cleanly.
-                    v.ViewTarget = viewCenter3d;
-                    v.ViewDirection = viewDir;
-                    v.ViewCenter = Point2d.Origin;
-                    v.TwistAngle = DatabaseHelpers.ToRadians(twistDeg);
-                    v.CustomScale = customScale;
-                    if (shadePlot.HasValue)
-                    {
-                        v.ShadePlot = shadePlot.Value;
-                    }
+                    v.VisualStyleId = visualStyleId;
+                }
 
-                    if (!visualStyleId.IsNull)
-                    {
-                        v.VisualStyleId = visualStyleId;
-                    }
+                DatabaseHelpers.ValidateAndApplyEntityProperties(v, db, tr, root, fallbackLayer);
+            });
 
-                    DatabaseHelpers.ValidateAndApplyEntityProperties(v, ctx.Db, ctx.Tr, root);
-                });
+        vp.On = true;
+        vp.UpdateDisplay();
+        vp.Locked = locked;
 
-            vp.On = true;
-            vp.UpdateDisplay();
-            vp.Locked = locked;
+        if (!deferRegen && isActiveDoc)
+        {
+            doc.Editor.Regen();
+        }
 
-            if (isActiveDoc)
-            {
-                ctx.Doc.Editor.Regen();
-            }
-
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                handle = vp.ObjectId.Handle.ToString(),
-                layout = resolvedLayoutName,
-                scale,
-                custom_scale = Math.Round(vp.CustomScale, 6),
-                view_target = new[] { Math.Round(viewCenter3d.X, 4), Math.Round(viewCenter3d.Y, 4), Math.Round(viewCenter3d.Z, 4) },
-                view_direction = new[] { Math.Round(viewDir.X, 4), Math.Round(viewDir.Y, 4), Math.Round(viewDir.Z, 4) },
-                twist_angle = twistDeg,
-                shade_plot = vp.ShadePlot.ToString(),
-                visual_style = resolvedVisualStyle,
-                locked,
-                document = ctx.Doc.Name,
-                revision = ctx.Session.Revision,
-            }, GatewayProtocol.WireJsonOptions);
-        }, requireIdle: true, expectedRevision: expectedRevision, documentName: documentName);
+        return new ViewportCreationResult(
+            vp.ObjectId.Handle.ToString(),
+            resolvedLayoutName,
+            scale,
+            Math.Round(vp.CustomScale, 6),
+            [Math.Round(viewCenter3d.X, 4), Math.Round(viewCenter3d.Y, 4), Math.Round(viewCenter3d.Z, 4)],
+            [Math.Round(viewDir.X, 4), Math.Round(viewDir.Y, 4), Math.Round(viewDir.Z, 4)],
+            twistDeg,
+            vp.ShadePlot.ToString(),
+            resolvedVisualStyle,
+            locked);
     }
 
     private static ShadePlotType? ParseShadePlot(string? raw)

@@ -104,6 +104,14 @@ EXPECTED_PHASE5_TOOLS = [
     "sample_civil3d_cross_section",
 ]
 
+EXPECTED_BATCH_TOOLS = [
+    "get_entities_batch",
+    "get_block_attributes_batch",
+    "get_system_variables_batch",
+    "set_system_variables_batch",
+    "query_civil3d_batch",
+]
+
 
 EXPECTED_ALIASES = [
     "read_layers",
@@ -134,6 +142,7 @@ async def test_tool_count_and_names():
         + len(EXPECTED_PHASE3_TOOLS)
         + len(EXPECTED_PHASE4_TOOLS)
         + len(EXPECTED_PHASE5_TOOLS)
+        + len(EXPECTED_BATCH_TOOLS)
     )
     assert len(tool_names) == expected_total, (
         f"Expected {expected_total} tools, found {len(tool_names)}: {tool_names}"
@@ -150,6 +159,9 @@ async def test_tool_count_and_names():
 
     for expected in EXPECTED_PHASE5_TOOLS:
         assert expected in tool_names, f"Missing Phase 5 tool: {expected}"
+
+    for expected in EXPECTED_BATCH_TOOLS:
+        assert expected in tool_names, f"Missing batch tool: {expected}"
 
     for alias in EXPECTED_ALIASES:
         assert alias in tool_names, f"Missing expected alias tool: {alias}"
@@ -777,3 +789,100 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
     # Omitting space when layout_name is supplied infers paper space automatically.
     await insert_raster_image(r"C:\assets\logo.png", 10, 20, layout_name="SHEET 01")
     assert posts[-1][1]["space"] == "paper"
+
+
+@pytest.mark.asyncio
+async def test_batch_tools_and_configure_drawing_units(monkeypatch):
+    from autocad_mcp import runtime
+    from autocad_mcp.tools.civil3d import query_civil3d_batch
+    from autocad_mcp.tools.documents import get_system_variables_batch, set_system_variables_batch
+    from autocad_mcp.tools.drafting import get_block_attributes_batch
+    from autocad_mcp.tools.entities import get_entities_batch
+    from autocad_mcp.tools.execution import configure_drawing_units
+
+    posts: list[tuple[str, dict]] = []
+
+    async def fake_post_json(endpoint: str, payload: dict, timeout: float | None = None) -> str:
+        posts.append((endpoint, payload))
+        return json.dumps({"status": "success", "ok": True, "endpoint": endpoint})
+
+    monkeypatch.setattr(runtime.gateway, "post_json", fake_post_json)
+
+    # 1. get_entities_batch
+    res = json.loads(await get_entities_batch(["1A", "2B"], document="Plan.dwg"))
+    assert res["ok"] is True
+    assert posts[-1][0] == "entities/get-batch"
+    assert posts[-1][1] == {"handles": ["1A", "2B"], "document": "Plan.dwg"}
+
+    too_many = [f"{i:X}" for i in range(1, 502)]
+    err_ent = json.loads(await get_entities_batch(too_many))
+    assert err_ent["ok"] is False
+
+    # 2. get_block_attributes_batch
+    res_blk = json.loads(await get_block_attributes_batch("1A,2B"))
+    assert res_blk["ok"] is True
+    assert posts[-1][0] == "blocks/attributes/batch"
+    assert posts[-1][1]["handles"] == ["1A", "2B"]
+
+    err_blk = json.loads(await get_block_attributes_batch(too_many))
+    assert err_blk["ok"] is False
+
+    # 3. get_system_variables_batch
+    res_sv_get = json.loads(await get_system_variables_batch(["INSUNITS", "MEASUREMENT"]))
+    assert res_sv_get["ok"] is True
+    assert posts[-1][0] == "sysvar/batch"
+    assert posts[-1][1] == {"names": ["INSUNITS", "MEASUREMENT"]}
+
+    err_sv_blocked = json.loads(await get_system_variables_batch(["INSUNITS", "SECURELOAD"]))
+    assert err_sv_blocked["ok"] is False
+
+    # 4. set_system_variables_batch
+    res_sv_set = json.loads(
+        await set_system_variables_batch(
+            {"INSUNITS": 4, "DIMTXT": 0.22},
+            reset_ucs=True,
+            rollback_on_error=True,
+            document="Plan.dwg",
+        )
+    )
+    assert res_sv_set["ok"] is True
+    assert posts[-1][0] == "sysvar/batch"
+    assert posts[-1][1]["variables"] == {"INSUNITS": 4, "DIMTXT": 0.22}
+    assert posts[-1][1]["reset_ucs"] is True
+    assert posts[-1][1]["rollback_on_error"] is True
+
+    err_sv_write_blocked = json.loads(await set_system_variables_batch({"TRUSTEDPATHS": "C:\\bad"}))
+    assert err_sv_write_blocked["ok"] is False
+
+    err_sv_nan = json.loads(await set_system_variables_batch({"DIMTXT": float("nan")}))
+    assert err_sv_nan["ok"] is False
+
+    # 5. query_civil3d_batch
+    res_c3d = json.loads(
+        await query_civil3d_batch(
+            [{"type": "elevation", "x": 100.0, "y": 200.0}],
+            surface_name="EG",
+            alignment_name="Road1",
+        )
+    )
+    assert res_c3d["ok"] is True
+    assert posts[-1][0] == "civil/query-batch"
+    assert posts[-1][1]["surface"] == "EG"
+    assert posts[-1][1]["alignment"] == "Road1"
+
+    err_c3d_ctrl = json.loads(
+        await query_civil3d_batch([{"type": "elevation", "x": 1, "y": 2}], surface_name="BAD\nNAME")
+    )
+    assert err_c3d_ctrl["ok"] is False
+
+    # 6. configure_drawing_units routes to sysvar/batch (no longer /execute)
+    posts.clear()
+    res_cfg = json.loads(await configure_drawing_units())
+    assert res_cfg["ok"] is True
+    assert len(posts) == 1
+    assert posts[0][0] == "sysvar/batch"
+    assert posts[0][1]["reset_ucs"] is True
+    assert posts[0][1]["rollback_on_error"] is True
+    assert len(posts[0][1]["variables"]) == 14
+    assert posts[0][1]["variables"]["INSUNITS"] == 4
+    assert posts[0][1]["variables"]["DIMTAD"] == 1

@@ -45,10 +45,11 @@ internal static class ToolModeTests
         Func<string, Func<Task>, Task> runAsync)
     {
         run("ToolModeParser parses empty, case-insensitive modes, env vars, and rejects invalid values", TestToolModeParser);
-        run("AutoCADToolCatalog discovers 10 domains, 90 total, 76 canonical, 14 aliases, and exact 28 core tools", TestCatalogDiscoveryAndSchemas);
+        run("AutoCADToolCatalog discovers 10 domains, 95 total, 81 canonical, 14 aliases, and exact 28 core tools", TestCatalogDiscoveryAndSchemas);
         run("CompoundDispatcher.BuildHelp returns overview, targeted schemas, alias resolution, and cross-domain hints", TestCompoundHelp);
         await runAsync("CompoundDispatcher.DispatchAsync validates inputs and dispatches sync, async, alias, and native JSON payloads", TestCompoundDispatchAsync);
-        run("McpToolRegistrationExtensions registers 90, 28, and 10 tools by mode with valid compound schemas", TestMcpRegistrationModes);
+        run("McpToolRegistrationExtensions registers 95, 28, and 10 tools by mode with valid compound schemas", TestMcpRegistrationModes);
+        await runAsync("Batch read/write MCP tools and configure_drawing_units route to batch Gateway endpoints with policy enforcement", TestBatchToolsAndConfigureDrawingUnitsAsync);
         await runAsync("Thermos regressions: structured anyOf schemas, cross-domain aliases, async errors, DI scoping, and batch validation", TestThermosRegressionsAsync);
         await runAsync("Out-of-process STDIO MCP server respects AUTOCAD_MCP_TOOL_MODE and AUTOCAD_MCP_OUTPUT_FORMAT", TestStdioEndToEndAsync);
     }
@@ -90,8 +91,8 @@ internal static class ToolModeTests
         var catalog = new AutoCADToolCatalog();
 
         AssertEqual(10, catalog.Domains.Count, "10 tool domains");
-        AssertEqual(90, catalog.AllActions.Count, "90 total tools");
-        AssertEqual(76, catalog.CanonicalActions.Count, "76 canonical actions");
+        AssertEqual(95, catalog.AllActions.Count, "95 total tools");
+        AssertEqual(81, catalog.CanonicalActions.Count, "81 canonical actions");
         AssertEqual(28, catalog.CoreActions.Count, "28 core tools");
         AssertEqual(14, catalog.AllActions.Count(a => a.IsAlias), "14 legacy aliases");
         AssertTrue(catalog.CoreActions.All(a => !a.IsAlias), "core mode excludes all aliases");
@@ -324,7 +325,7 @@ internal static class ToolModeTests
     {
         foreach (var (mode, expectedCount) in new[]
         {
-            (ToolMode.Granular, 90),
+            (ToolMode.Granular, 95),
             (ToolMode.Core, 28),
             (ToolMode.Compound, 10),
         })
@@ -365,7 +366,7 @@ internal static class ToolModeTests
         await VerifyStdioModeAsync(serverDll, "compound", 10, ExpectedCompoundTools, callDistanceCheck: true, outputFormat: "compact");
         await VerifyStdioModeAsync(serverDll, "compound", 10, ExpectedCompoundTools, callDistanceCheck: true, outputFormat: "json");
         await VerifyStdioModeAsync(serverDll, "core", 28, ExpectedCoreTools, callDistanceCheck: false, outputFormat: "compact");
-        await VerifyStdioModeAsync(serverDll, "granular", 90, null, callDistanceCheck: false, outputFormat: "compact");
+        await VerifyStdioModeAsync(serverDll, "granular", 95, null, callDistanceCheck: false, outputFormat: "compact");
 
         await AssertInvalidEnvVarExitsAsync(serverDll, ToolModeParser.EnvVarName, "invalid_mode_xyz");
         await AssertInvalidEnvVarExitsAsync(serverDll, OutputFormatParser.EnvVarName, "xml");
@@ -780,6 +781,93 @@ internal static class ToolModeTests
             AutoCADGatewayClient.HeavyOperationTimeoutMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "lisp/load"),
             "lisp/load uses heavy operation timeout");
+    }
+
+    private static async Task TestBatchToolsAndConfigureDrawingUnitsAsync()
+    {
+        var mockGateway = new RecordingGatewayClient();
+        var entityTools = new EntityTools(mockGateway);
+        var draftingTools = new DraftingTools(mockGateway);
+        var documentTools = new DocumentTools(mockGateway);
+        var civilTools = new Civil3DTools(mockGateway);
+        var executionTools = new ExecutionTools(mockGateway);
+
+        await entityTools.GetEntitiesBatch("1A,2B", document: "Plan.dwg");
+        AssertEqual("POST:entities/get-batch", mockGateway.Calls[^1].Route, "GetEntitiesBatch posts to entities/get-batch");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"1A\"", StringComparison.Ordinal) && mockGateway.Calls[^1].Body.Contains("\"2B\"", StringComparison.Ordinal), "GetEntitiesBatch forwards handles");
+
+        string tooManyHandles = string.Join(",", Enumerable.Range(1, SecurityPolicy.MaxBatchOperations + 1).Select(i => i.ToString("X")));
+        using (var doc = JsonDocument.Parse(await entityTools.GetEntitiesBatch(tooManyHandles)))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "GetEntitiesBatch rejects >500 handles");
+        }
+
+        await draftingTools.GetBlockAttributesBatch("[\"1A\",\"2B\"]", document: "Plan.dwg");
+        AssertEqual("POST:blocks/attributes/batch", mockGateway.Calls[^1].Route, "GetBlockAttributesBatch posts to blocks/attributes/batch");
+
+        using (var doc = JsonDocument.Parse(await draftingTools.GetBlockAttributesBatch(tooManyHandles)))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "GetBlockAttributesBatch rejects >500 handles");
+        }
+
+        await documentTools.GetSystemVariablesBatch("INSUNITS,MEASUREMENT");
+        AssertEqual("POST:sysvar/batch", mockGateway.Calls[^1].Route, "GetSystemVariablesBatch posts to sysvar/batch");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"names\"", StringComparison.Ordinal), "GetSystemVariablesBatch sends names array");
+
+        using (var doc = JsonDocument.Parse(await documentTools.GetSystemVariablesBatch("INSUNITS,SECURELOAD")))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "GetSystemVariablesBatch rejects blocked sysvar");
+        }
+
+        await documentTools.SetSystemVariablesBatch("{\"INSUNITS\":4,\"MEASUREMENT\":1}", resetUcs: true, rollbackOnError: true, document: "Plan.dwg");
+        AssertEqual("POST:sysvar/batch", mockGateway.Calls[^1].Route, "SetSystemVariablesBatch posts to sysvar/batch");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"reset_ucs\":true", StringComparison.Ordinal), "SetSystemVariablesBatch forwards reset_ucs");
+
+        using (var doc = JsonDocument.Parse(await documentTools.SetSystemVariablesBatch("{\"TRUSTEDPATHS\":\"C:\\\\bad\"}")))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "SetSystemVariablesBatch rejects blocked sysvar");
+        }
+
+        await civilTools.QueryCivil3DBatch("[{\"type\":\"elevation\",\"x\":10,\"y\":20}]", surfaceName: "EG", alignmentName: "Road1");
+        AssertEqual("POST:civil/query-batch", mockGateway.Calls[^1].Route, "QueryCivil3DBatch posts to civil/query-batch");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"surface\":\"EG\"", StringComparison.Ordinal), "QueryCivil3DBatch forwards default surface");
+
+        using (var doc = JsonDocument.Parse(await civilTools.QueryCivil3DBatch("[{\"type\":\"elevation\",\"x\":10,\"y\":20}]", surfaceName: "BAD\nNAME")))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "QueryCivil3DBatch rejects control chars in surfaceName");
+        }
+
+        mockGateway.Calls.Clear();
+        await executionTools.ConfigureDrawingUnits();
+        AssertEqual(1, mockGateway.Calls.Count, "ConfigureDrawingUnits makes a single Gateway call");
+        AssertEqual("POST:sysvar/batch", mockGateway.Calls[0].Route, "ConfigureDrawingUnits routes to POST sysvar/batch");
+        using (var cfgDoc = JsonDocument.Parse(mockGateway.Calls[0].Body))
+        {
+            AssertTrue(cfgDoc.RootElement.GetProperty("reset_ucs").GetBoolean(), "ConfigureDrawingUnits sets reset_ucs=true");
+            AssertTrue(cfgDoc.RootElement.GetProperty("rollback_on_error").GetBoolean(), "ConfigureDrawingUnits sets rollback_on_error=true");
+            AssertEqual(14, cfgDoc.RootElement.GetProperty("variables").EnumerateObject().Count(), "ConfigureDrawingUnits sets all 14 metric variables");
+            AssertEqual(4, cfgDoc.RootElement.GetProperty("variables").GetProperty("INSUNITS").GetInt32(), "ConfigureDrawingUnits sets INSUNITS=4");
+        }
+
+        foreach (string roTool in new[] { "get_entities_batch", "get_block_attributes_batch", "get_system_variables_batch", "query_civil3d_batch" })
+        {
+            ToolAnnotationSpec spec = ToolAnnotationPolicy.ResolveForTool(roTool);
+            AssertTrue(spec.ReadOnly && !spec.Destructive && spec.Idempotent, $"{roTool} has read-only annotations");
+        }
+
+        ToolAnnotationSpec setSysBatchSpec = ToolAnnotationPolicy.ResolveForTool("set_system_variables_batch");
+        AssertTrue(!setSysBatchSpec.ReadOnly && !setSysBatchSpec.Destructive && setSysBatchSpec.Idempotent, "set_system_variables_batch is idempotent non-destructive mutator");
+
+        var catalog = new AutoCADToolCatalog();
+        var dispatcher = new CompoundDispatcher(
+            catalog,
+            type => Activator.CreateInstance(type, mockGateway)
+                ?? throw new InvalidOperationException($"Cannot instantiate {type.Name}."));
+        using var qDoc = JsonDocument.Parse("{\"queries\":[{\"type\":\"elevation\",\"x\":1,\"y\":2}]}");
+        mockGateway.Calls.Clear();
+        string compoundCivil = await dispatcher.DispatchAsync("civil3d", "query_civil3d_batch", qDoc.RootElement.Clone());
+        AssertTrue(compoundCivil.Contains("\"ok\":true", StringComparison.Ordinal), "Compound dispatch for query_civil3d_batch succeeds");
+        AssertEqual("POST:civil/query-batch", mockGateway.Calls[0].Route, "Compound query_civil3d_batch posts to civil/query-batch");
     }
 
     private static string ResolveMcpServerDllPath()

@@ -8,6 +8,7 @@ from urllib.parse import quote
 from autocad_mcp import runtime
 from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, parse_points
 from autocad_mcp.policy import (
+    MAX_BATCH_OPERATIONS,
     MAX_TABLE_COLS,
     MAX_TABLE_ROWS,
     all_optional_finite,
@@ -315,6 +316,17 @@ async def get_block_attributes(handle: str, document: str | None = None) -> str:
     if document and document.strip():
         q += f"&document={quote(document.strip(), safe='')}"
     return await runtime.gateway.get_context(q)
+
+
+@domain.tool(name="get_block_attributes_batch")
+async def get_block_attributes_batch(handles: list[str] | str, document: str | None = None) -> str:
+    """Read AttributeReference tag maps for up to 500 BlockReference handles in a single read-only transaction."""
+    handle_list, handle_err = parse_valid_handles(handles, required=True)
+    if handle_err or not handle_list:
+        return error_json(handle_err or "'handles' must contain valid non-empty hexadecimal entity handles.")
+    if len(handle_list) > MAX_BATCH_OPERATIONS:
+        return error_json(f"'handles' cannot exceed {MAX_BATCH_OPERATIONS} items (got {len(handle_list)}).")
+    return await runtime.gateway.post_json("blocks/attributes/batch", {"handles": handle_list, "document": document})
 
 
 @domain.tool(name="set_block_attributes")

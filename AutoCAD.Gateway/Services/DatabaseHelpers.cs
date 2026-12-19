@@ -381,9 +381,18 @@ internal static class DatabaseHelpers
             expectedRevision: expectedRevision);
     }
 
-    internal static void ValidateAndApplyEntityProperties(Entity ent, Database db, Transaction tr, JsonElement spec)
+    internal static void ValidateAndApplyEntityProperties(
+        Entity ent,
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        string? fallbackLayer = null)
     {
         string? layer = GetStringOpt(spec, "layer");
+        if (string.IsNullOrWhiteSpace(layer) && !string.IsNullOrWhiteSpace(fallbackLayer))
+        {
+            layer = fallbackLayer;
+        }
         int? colorIndex = GetIntOpt(spec, "color_index") ?? GetIntOpt(spec, "colorIndex");
         string? linetype = GetStringOpt(spec, "linetype");
 

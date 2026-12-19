@@ -103,6 +103,30 @@ public sealed class EntityTools
         return await _gatewayClient.PostJsonAsync("entities/get", payload);
     }
 
+    /// <summary>Reads full geometry and properties of up to 500 entities in one read-only transaction.</summary>
+    /// <param name="handles">Comma-separated handles or JSON array of hexadecimal entity handles.</param>
+    /// <param name="document">Optional target open drawing name or session ID.</param>
+    /// <returns>Asynchronous task returning ordered per-handle entity inspection results JSON.</returns>
+    [McpServerTool(Name = "get_entities_batch")]
+    [Description("Inspect up to 500 entities by hexadecimal handle inside a single read-only transaction.")]
+    public async Task<string> GetEntitiesBatch(
+        [CompoundParam(StructuredJson = StructuredJsonKind.Array)] string handles,
+        string? document = null)
+    {
+        if (!CadFormat.TryParseValidHandles(handles, out List<string> parsedHandles, out string? handleErr, required: true))
+        {
+            return CadFormat.Error(handleErr ?? "'handles' must contain valid non-empty hexadecimal entity handles.");
+        }
+
+        if (parsedHandles.Count > SecurityPolicy.MaxBatchOperations)
+        {
+            return CadFormat.Error($"'handles' cannot exceed {SecurityPolicy.MaxBatchOperations} items (got {parsedHandles.Count}).");
+        }
+
+        string payload = JsonSerializer.Serialize(new { handles = parsedHandles, document });
+        return await _gatewayClient.PostJsonAsync("entities/get-batch", payload);
+    }
+
     /// <summary>Modifies properties or individual coordinates of an existing entity in one transaction.</summary>
     [McpServerTool(Name = "modify_entity")]
     [ToolExposure(Core = true)]
@@ -301,10 +325,10 @@ public sealed class EntityTools
         return await _gatewayClient.PostJsonAsync("entities/delete", payload);
     }
 
-    /// <summary>Executes up to 500 native layer and entity mutations in one atomic transaction (single Ctrl+Z undo step).</summary>
+    /// <summary>Executes up to 500 native layer, entity, drafting, viewport, and sysvar mutations in one atomic transaction.</summary>
     [McpServerTool(Name = "execute_native_batch")]
     [ToolExposure(Core = true)]
-    [Description("Execute up to 500 native ObjectARX operations (create, modify, transform, delete, create_layer, set_layer_state) in a single atomic transaction.")]
+    [Description("Execute up to 500 native ObjectARX operations (create, modify, transform, delete, create_layer, set_layer_state, create_dimension, create_mleader, create_hatch, create_table, insert_raster_image, set_block_attributes, create_viewport, set_sysvar) in a single atomic transaction.")]
     public async Task<string> ExecuteNativeBatch(
         [CompoundParam("operations", StructuredJson = StructuredJsonKind.Array)] string operationsJson,
         string defaultLayer = "0",

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import quote
 
 from autocad_mcp import runtime
 from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, num, parse_points
-from autocad_mcp.policy import error_json, has_control_chars
+from autocad_mcp.policy import MAX_BATCH_OPERATIONS, error_json, has_control_chars, parse_json_value
 from autocad_mcp.tool_mode import catalog
 
 domain = catalog.domain("civil3d")
@@ -195,3 +196,24 @@ async def sample_civil3d_cross_section(
     if surface_name and surface_name.strip():
         q += f"&surface={quote(surface_name.strip(), safe='')}"
     return await runtime.gateway.get_context(q)
+
+
+@domain.tool(name="query_civil3d_batch")
+async def query_civil3d_batch(
+    queries: list[dict[str, Any]] | str,
+    surface_name: str | None = None,
+    alignment_name: str | None = None,
+) -> str:
+    """Execute up to 500 Civil 3D surface elevation, station-offset, or point-at-station queries in one transaction."""
+    parsed_queries, q_err = parse_json_value(queries, list, "queries")
+    if q_err or parsed_queries is None or not (1 <= len(parsed_queries) <= MAX_BATCH_OPERATIONS):
+        return error_json(q_err or f"'queries' must contain between 1 and {MAX_BATCH_OPERATIONS} items.")
+    if has_control_chars(surface_name) or has_control_chars(alignment_name):
+        return error_json("Surface and alignment names cannot contain control characters.")
+
+    payload = {
+        "queries": parsed_queries,
+        "surface": surface_name.strip() if surface_name and surface_name.strip() else None,
+        "alignment": alignment_name.strip() if alignment_name and alignment_name.strip() else None,
+    }
+    return await runtime.gateway.post_json("civil/query-batch", payload)

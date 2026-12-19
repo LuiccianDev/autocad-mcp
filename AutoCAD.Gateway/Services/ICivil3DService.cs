@@ -81,4 +81,9 @@ public interface ICivil3DService
         double leftWidth,
         double rightWidth,
         double step);
+
+    /// <summary>Evaluates 1 to <c>SecurityPolicy.MaxBatchOperations</c> elevation, station_offset, and point_at_station queries in one read transaction.</summary>
+    /// <param name="body">JSON payload containing <c>queries</c> array and optional default <c>surface</c>/<c>alignment</c>.</param>
+    /// <returns>Serialized JSON batch query results.</returns>
+    Task<string> QueryBatchAsync(string body);
 }

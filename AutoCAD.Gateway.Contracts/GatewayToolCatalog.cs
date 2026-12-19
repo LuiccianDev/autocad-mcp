@@ -26,6 +26,7 @@ public static class GatewayRoutes
 
     public const string EntitiesQuery = "/entities/query";
     public const string EntitiesGet = "/entities/get";
+    public const string EntitiesGetBatch = "/entities/get-batch";
     public const string EntitiesCreate = "/entities/create";
     public const string EntitiesModify = "/entities/modify";
     public const string EntitiesTransform = "/entities/transform";
@@ -42,6 +43,7 @@ public static class GatewayRoutes
     public const string BlocksDefine = "/blocks/define";
     public const string BlocksDefinition = "/blocks/definition";
     public const string BlocksAttributes = "/blocks/attributes";
+    public const string BlocksAttributesBatch = "/blocks/attributes/batch";
     public const string BlocksXrefs = "/blocks/xrefs";
 
     public const string LayersCreate = "/layers/create";
@@ -64,6 +66,7 @@ public static class GatewayRoutes
     public const string DocumentsActivate = "/documents/activate";
     public const string DocumentsClose = "/documents/close";
     public const string SysVar = "/sysvar";
+    public const string SysVarBatch = "/sysvar/batch";
 
     public const string CivilStatus = "/civil/status";
     public const string CivilSurfaces = "/civil/surfaces";
@@ -76,6 +79,7 @@ public static class GatewayRoutes
     public const string CivilCrossSection = "/civil/cross-section";
     public const string CivilCreateAlignment = "/civil/alignment/create";
     public const string CivilCreateSurface = "/civil/surface/create";
+    public const string CivilQueryBatch = "/civil/query-batch";
 }
 
 /// <summary>
@@ -109,12 +113,13 @@ public static class GatewayToolCatalog
         // Native Entity CRUD, Spatial Query & Atomic Batch
         new("query_entities", "entities", "Filter entities by type, layer, space, 2D bbox, and text with revision-bound pagination cursors.", "POST", GatewayRoutes.EntitiesQuery, false, UndoKind.None, false),
         new("get_entity", "entities", "Inspect full geometry, layer, attributes, and revision of one entity by handle.", "POST", GatewayRoutes.EntitiesGet, false, UndoKind.None, false),
+        new("get_entities_batch", "entities", "Inspect full geometry, layer, attributes, and revision for up to 500 entity handles inside one read transaction.", "POST", GatewayRoutes.EntitiesGetBatch, false, UndoKind.None, false),
         new("create_entity", "entities", "Create a native entity (line, polyline, rectangle, circle, arc, text, mtext, block_ref) inside one transaction.", "POST", GatewayRoutes.EntitiesCreate, true, UndoKind.SingleStep, true),
         new("modify_entity", "entities", "Modify properties or individual coordinates of an entity by handle inside one transaction.", "POST", GatewayRoutes.EntitiesModify, true, UndoKind.SingleStep, true),
         new("transform_entities", "entities", "Move, rotate, scale, copy, or mirror entity handles atomically inside one transaction.", "POST", GatewayRoutes.EntitiesTransform, true, UndoKind.SingleStep, true),
         new("delete_entities", "entities", "Erase one or more entity handles atomically inside one transaction.", "POST", GatewayRoutes.EntitiesDelete, true, UndoKind.SingleStep, true),
         new("explode_entities", "entities", "Explode compound entities (polylines, blocks, dimensions) atomically inside one transaction.", "POST", GatewayRoutes.EntitiesExplode, true, UndoKind.SingleStep, true),
-        new("execute_batch", "entities", "Execute up to 500 native layer/entity operations inside one transaction with rollback controls.", "POST", GatewayRoutes.Batch, true, UndoKind.SingleStep, true),
+        new("execute_batch", "entities", "Execute up to 500 native layer, entity, annotation, raster image, block attribute, viewport, and sysvar operations inside one transaction with rollback controls.", "POST", GatewayRoutes.Batch, true, UndoKind.SingleStep, true),
 
         // Annotation, Drafting & Blocks
         new("create_dimension", "drafting", "Create aligned, rotated, radial, diametric, or angular native dimensions inside one transaction.", "POST", GatewayRoutes.DraftingDimension, true, UndoKind.SingleStep, true),
@@ -125,6 +130,7 @@ public static class GatewayToolCatalog
         new("define_block", "blocks", "Define a reusable BlockTableRecord from handles or inline operations and optional attributes.", "POST", GatewayRoutes.BlocksDefine, true, UndoKind.SingleStep, true),
         new("get_block_definition", "blocks", "Inspect entities, origin, Xref status, and attribute definitions of a named block.", "GET", GatewayRoutes.BlocksDefinition, false, UndoKind.None, false),
         new("get_block_attributes", "blocks", "Read AttributeReference tag values of an inserted BlockReference handle.", "GET", GatewayRoutes.BlocksAttributes, false, UndoKind.None, false),
+        new("get_block_attributes_batch", "blocks", "Read AttributeReference tag values for up to 500 BlockReference handles inside one read transaction.", "POST", GatewayRoutes.BlocksAttributesBatch, false, UndoKind.None, false),
         new("set_block_attributes", "blocks", "Update AttributeReference values on a BlockReference handle inside one transaction.", "POST", GatewayRoutes.BlocksAttributes, true, UndoKind.SingleStep, true),
         new("list_xrefs", "blocks", "List external reference (Xref) definitions, paths, and resolution statuses.", "GET", GatewayRoutes.BlocksXrefs, false, UndoKind.None, false),
 
@@ -152,6 +158,7 @@ public static class GatewayToolCatalog
         new("close_document", "documents", "Close an open drawing requiring explicit save or discard confirmation and Edit Guard check.", "POST", GatewayRoutes.DocumentsClose, true, UndoKind.NotUndoable, true),
         new("get_system_variable", "sysvar", "Read a non-security AutoCAD system variable safely.", "GET", GatewayRoutes.SysVar, false, UndoKind.None, false),
         new("set_system_variable", "sysvar", "Set a non-security system variable on the active MDI drawing under Edit Guard (may touch profile/session scope).", "POST", GatewayRoutes.SysVar, true, UndoKind.NotUndoable, true),
+        new("sysvar_batch", "sysvar", "Read a list of system variables or atomically write a map of system variables (with optional World UCS reset) on the active drawing.", "POST", GatewayRoutes.SysVarBatch, true, UndoKind.NotUndoable, true),
 
         // Autodesk Civil 3D 2027
         new("civil_status", "civil3d", "Check whether Civil 3D 2027 runtime modules are loaded and summarize TIN/Alignment counts.", "GET", GatewayRoutes.CivilStatus, false, UndoKind.None, false),
@@ -165,6 +172,7 @@ public static class GatewayToolCatalog
         new("civil_cross_section", "civil3d", "Sample transverse ground elevations perpendicular to an alignment at a station.", "GET", GatewayRoutes.CivilCrossSection, false, UndoKind.None, false),
         new("civil_create_alignment", "civil3d", "Create a Civil 3D horizontal alignment from PI vertices and fixed curve radius across multiple DB steps.", "POST", GatewayRoutes.CivilCreateAlignment, true, UndoKind.MultiStep, true),
         new("civil_create_surface", "civil3d", "Create a Civil 3D TIN surface from 3D points across multiple DB steps.", "POST", GatewayRoutes.CivilCreateSurface, true, UndoKind.MultiStep, true),
+        new("civil_query_batch", "civil3d", "Evaluate up to 500 Civil 3D elevation, station_offset, and point_at_station queries inside one read transaction.", "POST", GatewayRoutes.CivilQueryBatch, false, UndoKind.None, false),
     ];
 
     /// <summary>Returns concise operational rules and safety invariants for AI agents driving AutoCAD.</summary>

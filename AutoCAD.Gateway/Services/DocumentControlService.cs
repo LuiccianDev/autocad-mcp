@@ -350,6 +350,10 @@ public static class DocumentControlService
         });
     }
 
+    internal readonly record struct SysVarSnapshot(string Name, object? PreviousValue);
+
+    internal readonly record struct SysVarWriteResult(string Name, object? PreviousValue, object? NewValue);
+
     /// <summary>
     /// Sets an AutoCAD system variable on the active MDI document while blocking security-sensitive variables
     /// and enforcing Edit Guard protection.
@@ -358,15 +362,7 @@ public static class DocumentControlService
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
         string name = DatabaseHelpers.GetRequiredString(root, "name");
-        if (!SecurityPolicy.IsValidSymbolName(name))
-        {
-            throw new AcadGatewayException("bad_argument", $"Invalid system variable name '{name}'.");
-        }
-
-        if (SecurityPolicy.IsBlockedSystemVariable(name))
-        {
-            throw new AcadGatewayException("forbidden", $"Modifying security-sensitive system variable '{name}' is blocked.");
-        }
+        ValidateSystemVariableName(name, isWrite: true);
 
         if (!root.TryGetProperty("value", out JsonElement valEl) || valEl.ValueKind == JsonValueKind.Null)
         {
@@ -377,46 +373,344 @@ public static class DocumentControlService
 
         return Acad.RunOnDocumentAsync((doc, _) =>
         {
-            if (!ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument))
-            {
-                throw new AcadGatewayException(
-                    "bad_argument",
-                    $"System variable '{name}' can only be modified on the active drawing. Activate '{doc.Name}' first.");
-            }
-
-            object? current;
-            try
-            {
-                current = AcApp.GetSystemVariable(name);
-            }
-            catch (Exception ex)
-            {
-                throw new AcadGatewayException("not_found", $"Unknown AutoCAD system variable '{name}'.", ex.Message);
-            }
-
-            try
-            {
-                object coerced = CoerceSysVarValue(name, valEl, current);
-                AcApp.SetSystemVariable(name, coerced);
-            }
-            catch (AcadGatewayException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                throw new AcadGatewayException("bad_argument", $"Could not set system variable '{name}': {ex.Message}");
-            }
-
+            SysVarWriteResult res = SetSystemVariableOnActiveDoc(doc, name, valEl);
             return JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
-                name = name.ToUpperInvariant(),
-                value = ConvertSysVarForJson(AcApp.GetSystemVariable(name)),
+                name = res.Name,
+                value = res.NewValue,
                 document = doc.Name,
             }, GatewayProtocol.WireJsonOptions);
         }, write: true, requireIdle: true, documentName: documentName);
+    }
+
+    /// <summary>
+    /// Reads a batch of system variables via <c>MainThread.InvokeAsync</c> (when <c>names</c> is supplied)
+    /// or writes a map of system variables (and optional <c>reset_ucs</c> to World UCS) on the active MDI document
+    /// via <c>Acad.RunOnDocumentAsync</c> with snapshot-based rollback when <c>rollback_on_error</c> is true.
+    /// </summary>
+    public static Task<string> BatchSystemVariablesAsync(string body)
+    {
+        JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+        bool hasNames = root.TryGetProperty("names", out JsonElement namesEl) && namesEl.ValueKind != JsonValueKind.Null;
+        bool hasValues = root.TryGetProperty("values", out JsonElement valuesEl) && valuesEl.ValueKind != JsonValueKind.Null;
+        bool resetUcs = DatabaseHelpers.GetBoolOpt(root, "reset_ucs") ?? false;
+
+        if (hasNames && (hasValues || resetUcs))
+        {
+            throw new AcadGatewayException("bad_argument", "Provide either 'names' (read mode) or 'values'/'reset_ucs' (write mode), not both.");
+        }
+
+        if (!hasNames && !hasValues && !resetUcs)
+        {
+            throw new AcadGatewayException("bad_argument", "Provide either 'names' (array of variable names to read) or 'values' (object of variable values to write) / 'reset_ucs'.");
+        }
+
+        if (hasNames)
+        {
+            return BatchReadSystemVariablesAsync(namesEl);
+        }
+
+        bool rollbackOnError = DatabaseHelpers.GetBoolOpt(root, "rollback_on_error") ?? true;
+        string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        return BatchWriteSystemVariablesAsync(hasValues ? valuesEl : (JsonElement?)null, resetUcs, rollbackOnError, documentName);
+    }
+
+    private static Task<string> BatchReadSystemVariablesAsync(JsonElement namesEl)
+    {
+        if (namesEl.ValueKind != JsonValueKind.Array)
+        {
+            throw new AcadGatewayException("bad_argument", "'names' must be an array of system variable names.");
+        }
+
+        int count = namesEl.GetArrayLength();
+        if (count == 0 || count > SecurityPolicy.MaxBatchOperations)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"'names' must contain between 1 and {SecurityPolicy.MaxBatchOperations} items (got {count}).");
+        }
+
+        var names = new List<string>(count);
+        foreach (JsonElement item in namesEl.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                throw new AcadGatewayException("bad_argument", "Every entry in 'names' must be a non-empty string.");
+            }
+
+            string rawName = (item.GetString() ?? string.Empty).Trim();
+            ValidateSystemVariableName(rawName, isWrite: false);
+            names.Add(rawName);
+        }
+
+        return MainThread.InvokeAsync(() =>
+        {
+            var values = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            var results = new List<object>(count);
+            int succeeded = 0;
+            int failed = 0;
+
+            foreach (string name in names)
+            {
+                string upper = name.ToUpperInvariant();
+                try
+                {
+                    object? val = ConvertSysVarForJson(AcApp.GetSystemVariable(name));
+                    values[upper] = val;
+                    succeeded++;
+                    results.Add(new { name = upper, ok = true, value = val });
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    results.Add(new
+                    {
+                        name = upper,
+                        ok = false,
+                        error_code = "not_found",
+                        error = $"Unknown AutoCAD system variable '{name}': {ex.Message}",
+                    });
+                }
+            }
+
+            string status = failed == 0 ? "success" : (succeeded == 0 ? "error" : "partial_error");
+            return JsonSerializer.Serialize(new
+            {
+                status,
+                ok = failed == 0,
+                mode = "read",
+                count,
+                succeeded,
+                failed,
+                values,
+                results,
+            }, GatewayProtocol.WireJsonOptions);
+        });
+    }
+
+    private static Task<string> BatchWriteSystemVariablesAsync(
+        JsonElement? valuesEl,
+        bool resetUcs,
+        bool rollbackOnError,
+        string? documentName)
+    {
+        var entries = new List<(string Name, JsonElement Value)>();
+        if (valuesEl.HasValue)
+        {
+            if (valuesEl.Value.ValueKind != JsonValueKind.Object)
+            {
+                throw new AcadGatewayException("bad_argument", "'values' must be a JSON object mapping variable names to values.");
+            }
+
+            foreach (JsonProperty prop in valuesEl.Value.EnumerateObject())
+            {
+                string name = prop.Name.Trim();
+                ValidateSystemVariableName(name, isWrite: true);
+                if (prop.Value.ValueKind == JsonValueKind.Null)
+                {
+                    throw new AcadGatewayException("bad_argument", $"System variable '{name}' value cannot be null.");
+                }
+
+                entries.Add((name, prop.Value.Clone()));
+            }
+
+            if (entries.Count > SecurityPolicy.MaxBatchOperations)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"'values' cannot exceed {SecurityPolicy.MaxBatchOperations} system variables (got {entries.Count}).");
+            }
+        }
+
+        if (entries.Count == 0 && !resetUcs)
+        {
+            throw new AcadGatewayException("bad_argument", "'values' must contain at least one system variable when 'reset_ucs' is false.");
+        }
+
+        return Acad.RunOnDocumentAsync((doc, _) =>
+        {
+            if (!ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument))
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"System variables can only be modified on the active drawing. Activate '{doc.Name}' first.");
+            }
+
+            var snapshots = new List<SysVarSnapshot>(entries.Count);
+            var updatedValues = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            var results = new List<object>(entries.Count);
+            int succeeded = 0;
+            int failed = 0;
+            bool ucsResetApplied = false;
+            Autodesk.AutoCAD.Geometry.Matrix3d? previousUcs = null;
+
+            try
+            {
+                foreach (var (name, valEl) in entries)
+                {
+                    if (rollbackOnError)
+                    {
+                        SysVarWriteResult res = SetSystemVariableOnActiveDoc(doc, name, valEl);
+                        snapshots.Add(new SysVarSnapshot(res.Name, res.PreviousValue));
+                        updatedValues[res.Name] = res.NewValue;
+                        succeeded++;
+                        results.Add(new { name = res.Name, ok = true, value = res.NewValue });
+                    }
+                    else
+                    {
+                        try
+                        {
+                            SysVarWriteResult res = SetSystemVariableOnActiveDoc(doc, name, valEl);
+                            updatedValues[res.Name] = res.NewValue;
+                            succeeded++;
+                            results.Add(new { name = res.Name, ok = true, value = res.NewValue });
+                        }
+                        catch (AcadGatewayException ex)
+                        {
+                            failed++;
+                            results.Add(new { name = name.ToUpperInvariant(), ok = false, error_code = ex.Code, error = ex.Message });
+                        }
+                        catch (Exception ex)
+                        {
+                            failed++;
+                            results.Add(new { name = name.ToUpperInvariant(), ok = false, error_code = "autocad_error", error = ex.Message });
+                        }
+                    }
+                }
+
+                if (resetUcs)
+                {
+                    previousUcs = doc.Editor.CurrentUserCoordinateSystem;
+                    doc.Editor.CurrentUserCoordinateSystem = Autodesk.AutoCAD.Geometry.Matrix3d.Identity;
+                    ucsResetApplied = true;
+                }
+            }
+            catch
+            {
+                if (rollbackOnError)
+                {
+                    if (ucsResetApplied && previousUcs.HasValue)
+                    {
+                        try
+                        {
+                            doc.Editor.CurrentUserCoordinateSystem = previousUcs.Value;
+                        }
+                        catch (Exception restoreUcsEx)
+                        {
+                            System.Diagnostics.Trace.TraceWarning("Best-effort UCS rollback failed: {0}", restoreUcsEx.Message);
+                        }
+                    }
+
+                    RestoreSystemVariables(snapshots);
+                }
+
+                throw;
+            }
+
+            string status = failed == 0 ? "success" : (succeeded == 0 ? "error" : "partial_error");
+            return JsonSerializer.Serialize(new
+            {
+                status,
+                ok = failed == 0,
+                mode = "write",
+                rolled_back = false,
+                ucs_reset = ucsResetApplied,
+                count = entries.Count,
+                succeeded,
+                failed,
+                values = updatedValues,
+                results,
+                document = doc.Name,
+            }, GatewayProtocol.WireJsonOptions);
+        }, write: true, requireIdle: true, documentName: documentName);
+    }
+
+    internal static void ValidateSystemVariableName(string name, bool isWrite)
+    {
+        if (!SecurityPolicy.IsValidSymbolName(name))
+        {
+            throw new AcadGatewayException("bad_argument", $"Invalid system variable name '{name}'.");
+        }
+
+        if (SecurityPolicy.IsBlockedSystemVariable(name))
+        {
+            string verb = isWrite ? "Modifying" : "Access to";
+            throw new AcadGatewayException("forbidden", $"{verb} security-sensitive system variable '{name}' is blocked.");
+        }
+    }
+
+    internal static SysVarWriteResult SetSystemVariableOnActiveDoc(
+        Autodesk.AutoCAD.ApplicationServices.Document doc,
+        string name,
+        JsonElement valEl)
+    {
+        ValidateSystemVariableName(name, isWrite: true);
+        if (valEl.ValueKind == JsonValueKind.Null)
+        {
+            throw new AcadGatewayException("bad_argument", $"Parameter 'value' for system variable '{name}' cannot be null.");
+        }
+
+        if (!ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument))
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"System variable '{name}' can only be modified on the active drawing. Activate '{doc.Name}' first.");
+        }
+
+        object? current;
+        try
+        {
+            current = AcApp.GetSystemVariable(name);
+        }
+        catch (Exception ex)
+        {
+            throw new AcadGatewayException("not_found", $"Unknown AutoCAD system variable '{name}'.", ex.Message);
+        }
+
+        try
+        {
+            object coerced = CoerceSysVarValue(name, valEl, current);
+            AcApp.SetSystemVariable(name, coerced);
+        }
+        catch (AcadGatewayException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new AcadGatewayException("bad_argument", $"Could not set system variable '{name}': {ex.Message}");
+        }
+
+        return new SysVarWriteResult(
+            name.ToUpperInvariant(),
+            current,
+            ConvertSysVarForJson(AcApp.GetSystemVariable(name)));
+    }
+
+    internal static void RestoreSystemVariables(IReadOnlyList<SysVarSnapshot> snapshots)
+    {
+        for (int i = snapshots.Count - 1; i >= 0; i--)
+        {
+            SysVarSnapshot snap = snapshots[i];
+            if (snap.PreviousValue is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                AcApp.SetSystemVariable(snap.Name, snap.PreviousValue);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.TraceWarning(
+                    "Best-effort rollback of system variable '{0}' failed: {1}",
+                    snap.Name,
+                    ex.Message);
+            }
+        }
     }
 
     private static object? ConvertSysVarForJson(object? value) => value switch

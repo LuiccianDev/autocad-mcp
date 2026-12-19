@@ -275,6 +275,61 @@ public sealed class Civil3DTools
         return _gatewayClient.GetContextAsync(query);
     }
 
+    /// <summary>Executes up to 500 Civil 3D surface elevation, station-offset, or point-at-station queries in one transaction.</summary>
+    /// <param name="queriesJson">JSON array of Civil 3D query objects with type (elevation, station_offset, point_at_station).</param>
+    /// <param name="surfaceName">Optional default TIN surface name for elevation queries.</param>
+    /// <param name="alignmentName">Optional default horizontal alignment name for alignment queries.</param>
+    /// <returns>Asynchronous task returning ordered per-query results JSON.</returns>
+    [McpServerTool(Name = "query_civil3d_batch")]
+    [Description("Execute up to 500 Civil 3D surface elevation, station-offset, or point-at-station queries in one transaction.")]
+    public Task<string> QueryCivil3DBatch(
+        [CompoundParam("queries", StructuredJson = StructuredJsonKind.Array)] string queriesJson,
+        string? surfaceName = null,
+        string? alignmentName = null)
+    {
+        if (string.IsNullOrWhiteSpace(queriesJson))
+        {
+            return Task.FromResult(CadFormat.Error("'queriesJson' cannot be empty."));
+        }
+
+        if (CadFormat.HasControlChars(surfaceName) || CadFormat.HasControlChars(alignmentName))
+        {
+            return Task.FromResult(CadFormat.Error("Surface and alignment names cannot contain control characters."));
+        }
+
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(queriesJson);
+        }
+        catch (JsonException ex)
+        {
+            return Task.FromResult(CadFormat.Error($"Invalid JSON in 'queriesJson': {ex.Message}"));
+        }
+
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return Task.FromResult(CadFormat.Error("'queriesJson' must be a JSON array of query objects."));
+            }
+
+            int count = doc.RootElement.GetArrayLength();
+            if (count == 0 || count > SecurityPolicy.MaxBatchOperations)
+            {
+                return Task.FromResult(CadFormat.Error($"'queriesJson' must contain between 1 and {SecurityPolicy.MaxBatchOperations} items."));
+            }
+
+            string payload = JsonSerializer.Serialize(new
+            {
+                queries = doc.RootElement,
+                surface = string.IsNullOrWhiteSpace(surfaceName) ? null : surfaceName.Trim(),
+                alignment = string.IsNullOrWhiteSpace(alignmentName) ? null : alignmentName.Trim(),
+            });
+            return _gatewayClient.PostJsonAsync("civil/query-batch", payload);
+        }
+    }
+
     /// <summary>Alias for sample_longitudinal_profile.</summary>
     /// <param name="interval">Sampling step distance in meters (must be &gt; 0).</param>
     /// <param name="alignmentName">Alignment name; defaults to first available alignment if omitted.</param>

@@ -33,13 +33,16 @@ public static class ToolAnnotationPolicy
         // entities
         "query_entities",
         "get_entity",
+        "get_entities_batch",
         // drafting
         "get_block_definition",
         "get_block_attributes",
+        "get_block_attributes_batch",
         "list_xrefs",
         // documents
         "list_documents",
         "get_system_variable",
+        "get_system_variables_batch",
         // measurement
         "measure_distance",
         "calculate_polygon_area",
@@ -55,6 +58,7 @@ public static class ToolAnnotationPolicy
         "get_point_at_station",
         "sample_longitudinal_profile",
         "sample_civil3d_cross_section",
+        "query_civil3d_batch",
     };
 
     private static readonly HashSet<string> DestructiveTools = new(StringComparer.Ordinal)
@@ -97,6 +101,7 @@ public static class ToolAnnotationPolicy
         "allow_edit_document",
         "cancel_command",
         "set_system_variable",
+        "set_system_variables_batch",
         "configure_layout_page",
         "zoom_extents",
         "regen_all",

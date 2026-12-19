@@ -176,11 +176,14 @@ _READ_ONLY_TOOLS = frozenset({
     "get_gateway_guide",
     "query_entities",
     "get_entity",
+    "get_entities_batch",
     "get_block_definition",
     "get_block_attributes",
+    "get_block_attributes_batch",
     "list_xrefs",
     "list_documents",
     "get_system_variable",
+    "get_system_variables_batch",
     "measure_distance",
     "calculate_polygon_area",
     "ping_gateway",
@@ -193,6 +196,7 @@ _READ_ONLY_TOOLS = frozenset({
     "get_point_at_station",
     "sample_longitudinal_profile",
     "sample_civil3d_cross_section",
+    "query_civil3d_batch",
 })
 
 _DESTRUCTIVE_TOOLS = frozenset({
@@ -232,6 +236,7 @@ _IDEMPOTENT_MUTATORS = frozenset({
     "allow_edit_document",
     "cancel_command",
     "set_system_variable",
+    "set_system_variables_batch",
     "configure_layout_page",
     "zoom_extents",
     "regen_all",

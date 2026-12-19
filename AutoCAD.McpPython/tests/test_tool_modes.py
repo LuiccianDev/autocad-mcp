@@ -130,8 +130,8 @@ def test_parse_and_resolve_tool_mode(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_catalog_registration_validation_and_unwrapped_functions() -> None:
-    assert len(ALL_TOOL_EXPORTS) == 90
-    assert len(catalog.entries()) == 90
+    assert len(ALL_TOOL_EXPORTS) == 95
+    assert len(catalog.entries()) == 95
     assert {entry.name for entry in catalog.entries()} == set(ALL_TOOL_EXPORTS)
     assert {entry.name for entry in catalog.core_entries()} == EXPECTED_CORE_TOOLS
 
@@ -174,7 +174,7 @@ def test_catalog_registration_validation_and_unwrapped_functions() -> None:
 async def test_server_exposes_exact_tools_per_mode_and_reconfigures_idempotently() -> None:
     granular_server = srv.create_mcp_server(ToolMode.GRANULAR)
     granular_names = [tool.name for tool in await granular_server.list_tools()]
-    assert len(granular_names) == 90
+    assert len(granular_names) == 95
     assert set(granular_names) == set(ALL_TOOL_EXPORTS)
 
     core_server = srv.create_mcp_server(ToolMode.CORE)
@@ -188,7 +188,7 @@ async def test_server_exposes_exact_tools_per_mode_and_reconfigures_idempotently
 
     mutable_server = FastMCP("IdempotencyCheck")
     srv.configure_mcp_server(mutable_server, ToolMode.GRANULAR)
-    assert len(await mutable_server.list_tools()) == 90
+    assert len(await mutable_server.list_tools()) == 95
 
     srv.configure_mcp_server(mutable_server, ToolMode.COMPOUND)
     assert tuple(t.name for t in await mutable_server.list_tools()) == EXPECTED_COMPOUND_TOOLS
@@ -197,7 +197,7 @@ async def test_server_exposes_exact_tools_per_mode_and_reconfigures_idempotently
     assert {t.name for t in await mutable_server.list_tools()} == EXPECTED_CORE_TOOLS
 
     srv.configure_mcp_server(mutable_server, ToolMode.GRANULAR)
-    assert len(await mutable_server.list_tools()) == 90
+    assert len(await mutable_server.list_tools()) == 95
 
 
 @pytest.mark.asyncio

@@ -492,6 +492,30 @@ public sealed class DraftingTools
         return _gatewayClient.GetContextAsync(q);
     }
 
+    /// <summary>Reads AttributeReference tag maps for up to 500 BlockReference handles in one read-only transaction.</summary>
+    /// <param name="handles">Comma-separated handles or JSON array of hexadecimal BlockReference handles.</param>
+    /// <param name="document">Optional target open drawing name or session ID.</param>
+    /// <returns>Asynchronous task returning ordered per-handle block attribute maps JSON.</returns>
+    [McpServerTool(Name = "get_block_attributes_batch")]
+    [Description("Read AttributeReference tag maps for up to 500 BlockReference handles in a single read-only transaction.")]
+    public Task<string> GetBlockAttributesBatch(
+        [CompoundParam(StructuredJson = StructuredJsonKind.Array)] string handles,
+        string? document = null)
+    {
+        if (!CadFormat.TryParseValidHandles(handles, out List<string> parsedHandles, out string? handleErr, required: true))
+        {
+            return Task.FromResult(CadFormat.Error(handleErr ?? "'handles' must contain valid non-empty hexadecimal entity handles."));
+        }
+
+        if (parsedHandles.Count > SecurityPolicy.MaxBatchOperations)
+        {
+            return Task.FromResult(CadFormat.Error($"'handles' cannot exceed {SecurityPolicy.MaxBatchOperations} items (got {parsedHandles.Count})."));
+        }
+
+        string payload = JsonSerializer.Serialize(new { handles = parsedHandles, document });
+        return _gatewayClient.PostJsonAsync("blocks/attributes/batch", payload);
+    }
+
     /// <summary>Updates AttributeReference tag values on a BlockReference handle inside one transaction.</summary>
     /// <param name="handle">Hexadecimal BlockReference entity handle.</param>
     /// <param name="attributesJson">JSON object mapping attribute tags to replacement values.</param>

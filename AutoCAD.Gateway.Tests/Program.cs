@@ -433,7 +433,7 @@ internal static class Program
     private static void TestGatewayToolCatalog()
     {
         var all = GatewayToolCatalog.All;
-        AssertEqual(62, all.Count, "Catalog contains all 62 Gateway routes");
+        AssertEqual(66, all.Count, "Catalog contains all 66 Gateway routes");
 
         var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -458,6 +458,11 @@ internal static class Program
                 AssertTrue(tool.Mutating, $"Mutating/side-effect undo kind '{tool.Undo}' requires Mutating=true on {tool.Name}");
             }
         }
+
+        AssertTrue(seenKeys.Contains("POST /entities/get-batch"), "Catalog includes POST /entities/get-batch");
+        AssertTrue(seenKeys.Contains("POST /blocks/attributes/batch"), "Catalog includes POST /blocks/attributes/batch");
+        AssertTrue(seenKeys.Contains("POST /sysvar/batch"), "Catalog includes POST /sysvar/batch");
+        AssertTrue(seenKeys.Contains("POST /civil/query-batch"), "Catalog includes POST /civil/query-batch");
 
         string sampleJson = System.Text.Json.JsonSerializer.Serialize(all[0], GatewayProtocol.WireJsonOptions);
         AssertTrue(sampleJson.Contains("\"requires_edit_guard\":false", StringComparison.Ordinal), "Descriptor serializes snake_case flags");
