@@ -387,6 +387,16 @@ internal static class Program
         AssertTrue(LispSyntax.Validate("(princ \"abc)") is not null, "Unclosed string rejected");
         AssertTrue(LispSyntax.Validate(";| open comment (+ 1 2)") is not null, "Unclosed block comment rejected");
 
+        string atDepthLimit = new string('(', LispSyntax.MaxNestingDepth) + "1" + new string(')', LispSyntax.MaxNestingDepth);
+        AssertTrue(LispSyntax.Validate(atDepthLimit) is null, "Nesting at MaxNestingDepth accepted");
+        string overDepthLimit = new string('(', LispSyntax.MaxNestingDepth + 1) + "1" + new string(')', LispSyntax.MaxNestingDepth + 1);
+        AssertTrue(LispSyntax.Validate(overDepthLimit) is not null, "Nesting above MaxNestingDepth rejected");
+        string parensInString = "(princ \"" + new string('(', LispSyntax.MaxNestingDepth + 10) + "\")";
+        AssertTrue(LispSyntax.Validate(parensInString) is null, "Parens inside string literal do not count toward nesting depth");
+
+        AssertEqual("\"A\\\\B\\\"C D E\"", LispSyntax.EscapeString("A\\B\"C\nD\rE"), "EscapeString escapes slash, quote, and CR/LF");
+        AssertEqual("\"SAFE\"", LispSyntax.EscapeString("S\0A\u0003F\u001bE\u0007\t\u007f"), "EscapeString strips NUL, Ctrl+C, ESC, C0 controls, and DEL");
+
         AssertEqual(GatewayProtocol.MinLispTimeoutMs, GatewayProtocol.ClampLispTimeoutMs(10), "Timeout floor clamped");
         AssertEqual(GatewayProtocol.MaxLispTimeoutMs, GatewayProtocol.ClampLispTimeoutMs(9_999_999_999L), "Large long timeout clamped");
         AssertEqual(422, GatewayProtocol.MapErrorCodeToHttpStatus("lisp_error"), "lisp_error maps to 422");

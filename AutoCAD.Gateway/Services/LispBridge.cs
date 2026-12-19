@@ -248,25 +248,7 @@ public static class LispBridge
         }
     }
 
-    private static string EscapeLispString(string value)
-    {
-        var sb = new StringBuilder(value.Length + 2);
-        sb.Append('"');
-        foreach (char c in value)
-        {
-            switch (c)
-            {
-                case '\\': sb.Append("\\\\"); break;
-                case '"': sb.Append("\\\""); break;
-                case '\n':
-                case '\r': sb.Append(' '); break;
-                default: sb.Append(c); break;
-            }
-        }
-
-        sb.Append('"');
-        return sb.ToString();
-    }
+    private static string EscapeLispString(string value) => LispSyntax.EscapeString(value);
 
     private static async Task TryCancelActiveCommandAsync()
     {
@@ -299,19 +281,19 @@ public static class LispBridge
 
     private static string BuildDispatchExpression(string token) =>
         "(progn (vl-load-com)" +
-        "((lambda (*error* _amcp_ce _amcp_v _amcp_ok)" +
+        "((lambda (*error* _amcp_ok_fn _amcp_err_fn _amcp_ce _amcp_v _amcp_ok)" +
         "(setq _amcp_ce (getvar \"CMDECHO\"))" +
         "(setvar \"CMDECHO\" 0)" +
-        $"(setq *error* (function (lambda (msg) (setvar \"CMDECHO\" _amcp_ce) (acad-mcp-err \"{token}\" (if msg (vl-princ-to-string msg) \"AutoLISP error\")) (princ))))" +
+        $"(setq *error* (function (lambda (msg) (setvar \"CMDECHO\" _amcp_ce) (apply _amcp_err_fn (list \"{token}\" (if msg (vl-princ-to-string msg) \"AutoLISP error\"))) (princ))))" +
         $"(setq _amcp_v (vl-catch-all-apply (function (lambda () (eval (read (acad-mcp-source \"{token}\")))))))" +
         "(setvar \"CMDECHO\" _amcp_ce)" +
         "(if (vl-catch-all-error-p _amcp_v)" +
-        $"(acad-mcp-err \"{token}\" (vl-catch-all-error-message _amcp_v))" +
+        $"(apply _amcp_err_fn (list \"{token}\" (vl-catch-all-error-message _amcp_v)))" +
         "(progn " +
-        $"(setq _amcp_ok (vl-catch-all-apply (function (lambda () (acad-mcp-ok \"{token}\" _amcp_v)))))" +
+        $"(setq _amcp_ok (vl-catch-all-apply (function (lambda () (apply _amcp_ok_fn (list \"{token}\" _amcp_v))))))" +
         "(if (vl-catch-all-error-p _amcp_ok)" +
-        $"(acad-mcp-ok \"{token}\" (vl-princ-to-string _amcp_v))))))" +
-        "*error* nil nil nil)(princ))\n";
+        $"(apply _amcp_ok_fn (list \"{token}\" (vl-princ-to-string _amcp_v)))))))" +
+        "*error* acad-mcp-ok acad-mcp-err nil nil nil)(princ))\n";
 
     private static object? ConvertResult(TypedValue[] values)
     {
@@ -321,13 +303,20 @@ public static class LispBridge
         }
 
         int index = 0;
-        return ConvertOne(values, ref index);
+        return ConvertOne(values, ref index, 0);
     }
 
     private static double? FiniteOrNull(double value) => double.IsFinite(value) ? value : null;
 
-    private static object? ConvertOne(TypedValue[] values, ref int index)
+    private static object? ConvertOne(TypedValue[] values, ref int index, int depth)
     {
+        if (depth > LispSyntax.MaxNestingDepth)
+        {
+            throw new AcadGatewayException(
+                "lisp_error",
+                $"AutoLISP result exceeds maximum list nesting depth of {LispSyntax.MaxNestingDepth}.");
+        }
+
         if (index >= values.Length)
         {
             return null;
@@ -347,7 +336,7 @@ public static class LispBridge
                         continue;
                     }
 
-                    list.Add(ConvertOne(values, ref index));
+                    list.Add(ConvertOne(values, ref index, depth + 1));
                 }
 
                 if (index < values.Length)
