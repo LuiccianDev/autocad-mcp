@@ -414,14 +414,52 @@ internal static class Program
         AssertTrue(SecurityPolicy.IntersectsBbox(0, 0, 10, 10, 5, 5, 15, 15), "Overlapping bboxes intersect");
         AssertTrue(!SecurityPolicy.IntersectsBbox(0, 0, 10, 10, 11, 11, 20, 20), "Disjoint bboxes do not intersect");
 
-        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg", out _, out _, ".dwg"), "Valid local .dwg accepted");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg", out string normStd, out _, ".dwg"), "Valid local .dwg accepted");
+        AssertEqual(@"C:\drawings\plan.dwg", normStd, "Standard Windows path normalized");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath("C:/drawings/plan.dwg", out string normFwd, out _, ".dwg"), "Forward-slash Windows path accepted");
+        AssertEqual(@"C:\drawings\plan.dwg", normFwd, "Forward-slash path normalized to backslashes");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:/drawings//sub\plan.dwg", out string normMixed, out _, ".dwg"), "Mixed and repeated separators accepted");
+        AssertEqual(@"C:\drawings\sub\plan.dwg", normMixed, "Mixed and repeated separators collapsed");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath("C:/drawings///", out string normTrailDir, out _), "Trailing slashes on directory accepted without allowlist");
+        AssertEqual(@"C:\drawings", normTrailDir, "Trailing slashes stripped on non-root path");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg/", out string normTrailFile, out _, ".dwg"), "Trailing slash after filename normalized");
+        AssertEqual(@"C:\drawings\plan.dwg", normTrailFile, "Trailing slash stripped from file path");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\", out string normRootBack, out _), "Drive root with backslash accepted without allowlist");
+        AssertEqual(@"C:\", normRootBack, "Drive root retains trailing backslash");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath("C:///", out string normRootFwd, out _), "Drive root with repeated forward slashes accepted without allowlist");
+        AssertEqual(@"C:\", normRootFwd, "Drive root with repeated slashes normalized to X:\\");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\", out _, out _, ".dwg"), "Drive root rejected when extension allowlist is required");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\folder.v1\README", out string normDottedDir, out _), "Dotted parent folder path accepted without allowlist");
+        AssertEqual(@"C:\folder.v1\README", normDottedDir, "Dotted parent folder path preserved");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\folder.v1\README", out _, out _, ".v1"), "Dotted parent folder does not leak into extension");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\.dwg", out string normDotfile, out _), "Dotfile accepted without extension allowlist");
+        AssertEqual(@"C:\drawings\.dwg", normDotfile, "Dotfile path preserved");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\.dwg", out _, out _, ".dwg"), "Leading-dot filename rejected by extension allowlist");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\..dwg", out _, out _, ".dwg"), "Multi-leading-dot filename rejected by extension allowlist");
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\.hidden.dwg", out string normHiddenExt, out _, ".dwg"), "Dotfile with real extension accepted");
+        AssertEqual(@"C:\drawings\.hidden.dwg", normHiddenExt, "Dotfile with real extension preserved");
+
+        AssertTrue(SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\PLAN.DWG", out string normUpper, out _, ".dwg"), "Uppercase extension matched case-insensitively");
+        AssertEqual(@"C:\drawings\PLAN.DWG", normUpper, "Uppercase filename casing preserved");
+
         AssertTrue(SecurityPolicy.IsValidSymbolName("ARCH-WALLS"), "Valid layer name accepted");
         AssertTrue(!SecurityPolicy.IsValidSymbolName("BAD\nLAYER"), "Control char in symbol name rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\..\secret.dwg", out _, out _, ".dwg"), "Parent traversal rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\.\plan.dwg", out _, out _, ".dwg"), "Current-directory dot segment rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"\\server\share\plan.dwg", out _, out _, ".dwg"), "UNC share rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\plan.dwg:stream", out _, out _, ".dwg"), "Alternate data stream rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath(@"C:\drawings\script.exe", out _, out _, ".dwg"), "Disallowed extension rejected");
         AssertTrue(!SecurityPolicy.ValidateLocalFilePath("relative\\plan.dwg", out _, out _, ".dwg"), "Relative path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("/tmp/plan.dwg", out _, out _, ".dwg"), "POSIX absolute path rejected");
+        AssertTrue(!SecurityPolicy.ValidateLocalFilePath("C:plan.dwg", out _, out _, ".dwg"), "Drive-relative path rejected");
 
         AssertEqual(200, SecurityPolicy.MaxTableRows, "Table row cap enforced at 200");
         AssertEqual(50, SecurityPolicy.MaxTableCols, "Table column cap enforced at 50");

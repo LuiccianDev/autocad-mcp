@@ -377,25 +377,17 @@ public static class SecurityPolicy
             char.IsAsciiLetter(trimmed[0]) &&
             trimmed[1] == ':' &&
             trimmed[2] is '\\' or '/';
-        if (!isWinDriveAbs || !Path.IsPathFullyQualified(trimmed))
+        if (!isWinDriveAbs)
         {
             error = "File path must be an absolute local Windows path (for example C:\\folder\\file).";
             return false;
         }
 
-        try
-        {
-            normalized = Path.GetFullPath(trimmed);
-        }
-        catch (Exception ex)
-        {
-            error = $"Invalid file path: {ex.Message}";
-            return false;
-        }
+        normalized = NormalizeWindowsDrivePath(trimmed[0], segments);
 
         if (allowedExtensions is { Length: > 0 })
         {
-            string ext = Path.GetExtension(normalized);
+            string ext = GetWindowsFileExtension(normalized);
             bool allowed = allowedExtensions.Any(e =>
                 string.Equals(e, ext, StringComparison.OrdinalIgnoreCase));
             if (!allowed)
@@ -406,5 +398,40 @@ public static class SecurityPolicy
         }
 
         return true;
+    }
+
+    private static string NormalizeWindowsDrivePath(char driveLetter, string[] segments)
+    {
+        if (segments.Length <= 1)
+        {
+            return $"{driveLetter}:\\";
+        }
+
+        return $"{driveLetter}:\\{string.Join('\\', segments, 1, segments.Length - 1)}";
+    }
+
+    private static string GetWindowsFileExtension(string normalizedPath)
+    {
+        int sepIdx = normalizedPath.LastIndexOf('\\');
+        ReadOnlySpan<char> fileName = sepIdx >= 0
+            ? normalizedPath.AsSpan(sepIdx + 1)
+            : normalizedPath.AsSpan();
+
+        int dotIdx = fileName.LastIndexOf('.');
+        if (dotIdx <= 0)
+        {
+            return string.Empty;
+        }
+
+        // Match ntpath.splitext: leading dots without a preceding non-dot character are not an extension.
+        for (int i = 0; i < dotIdx; i++)
+        {
+            if (fileName[i] != '.')
+            {
+                return fileName[dotIdx..].ToString();
+            }
+        }
+
+        return string.Empty;
     }
 }
