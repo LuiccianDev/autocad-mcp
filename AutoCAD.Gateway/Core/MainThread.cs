@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoCAD.Gateway.Contracts;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace AutoCAD.Gateway.Core;
@@ -19,10 +21,11 @@ public static class MainThread
 
     private static readonly ConcurrentQueue<WorkItem> Queue = new();
     private static readonly Lock LifecycleLock = new();
+    private static readonly WakeCoalescer WakeGate = new();
     private static bool _hooked;
     private static bool _stopped;
 
-    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
 
@@ -63,6 +66,8 @@ public static class MainThread
             }
         }
 
+        WakeGate.Reset();
+
         while (Queue.TryDequeue(out WorkItem orphan))
         {
             try
@@ -78,6 +83,8 @@ public static class MainThread
 
     private static void OnIdle(object? sender, EventArgs e)
     {
+        WakeGate.Reset();
+
         int budget = DrainBudget;
         while (budget-- > 0 && Queue.TryDequeue(out WorkItem item))
         {
@@ -101,15 +108,29 @@ public static class MainThread
     {
         try
         {
-            nint hwnd = AcApp.MainWindow?.Handle ?? 0;
-            if (hwnd != 0)
+            WakeGate.TrySignal(static () =>
             {
-                PostMessageW(hwnd, 0, 0, 0);
-            }
+                nint hwnd = AcApp.MainWindow?.Handle ?? 0;
+                if (hwnd == 0)
+                {
+                    Trace.TraceWarning("Skipped WM_NULL wakeup because AutoCAD MainWindow handle is unavailable.");
+                    return false;
+                }
+
+                if (!PostMessageW(hwnd, 0, 0, 0))
+                {
+                    Trace.TraceWarning(
+                        "PostMessageW(WM_NULL) failed while waking AutoCAD main window loop (Win32 error {0}).",
+                        Marshal.GetLastWin32Error());
+                    return false;
+                }
+
+                return true;
+            });
         }
-        catch
+        catch (Exception ex)
         {
-            // Best-effort wakeup during message pump drain
+            Trace.TraceWarning("Exception while posting WM_NULL wakeup to AutoCAD main window loop: {0}", ex.Message);
         }
     }
 

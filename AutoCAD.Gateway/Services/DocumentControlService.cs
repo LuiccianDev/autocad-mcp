@@ -53,19 +53,32 @@ public static class DocumentControlService
         });
     }
 
-    /// <summary>Queues <c>Ctrl+C</c> cancellation sequences and reads updated command-line state after one idle yield.</summary>
+    /// <summary>
+    /// Cancels any active command on the active document via <c>Ctrl+C</c> and reports updated command-line state.
+    /// Returns in a single main-thread hop without sending escape characters when the editor is already idle.
+    /// </summary>
     public static async Task<string> CancelCommandAsync()
     {
-        string docName = await MainThread.InvokeAsync(() =>
+        var (docName, active, names, wasIdle) = await MainThread.InvokeAsync(() =>
         {
             Document doc = Acad.ActiveDocument;
+            var (cmdActive, cmdNames) = Acad.ReadCommandState();
+            if (cmdActive == 0 && doc.Editor.IsQuiescent)
+            {
+                return (doc.Name, cmdActive, cmdNames, true);
+            }
+
             doc.SendStringToExecute("\x03\x03", true, false, false);
-            return doc.Name;
+            return (doc.Name, cmdActive, cmdNames, false);
         }).ConfigureAwait(false);
 
-        // Allow AutoCAD one command-loop pass to process the queued ^C^C before sampling CMDACTIVE.
-        await Task.Delay(50).ConfigureAwait(false);
-        var (active, names) = await MainThread.InvokeAsync(Acad.ReadCommandState).ConfigureAwait(false);
+        if (!wasIdle)
+        {
+            // Allow AutoCAD one command-loop pass to process the queued ^C^C before sampling CMDACTIVE.
+            await Task.Delay(50).ConfigureAwait(false);
+            (active, names) = await MainThread.InvokeAsync(Acad.ReadCommandState).ConfigureAwait(false);
+        }
+
         CommandLineState? cmdState = CommandLineState.FromSystemVariables(active, names);
 
         return JsonSerializer.Serialize(new

@@ -26,6 +26,8 @@ internal static class Program
         Run("QueryCursor validates signature, document, fingerprint, bounds, TTL, and revision", TestQueryCursor);
         Run("InstanceDiscovery publishes atomically, prunes dead PIDs, and matches port", TestInstanceDiscovery);
         Run("CommandLineState classifies idle, active prompt, dialog bit, and timeout", TestCommandLineState);
+        Run("CommandLineState.FromLispCallback masks LispActiveBit while preserving active commands and dialogs", TestCommandLineStateLispCallback);
+        Run("WakeCoalescer coalesces concurrent signals and resets on drain, failure, or exception", TestWakeCoalescer);
         Run("LispSyntax and GatewayProtocol validate delimiters, NUL bytes, timeouts, and error status mapping", TestLispSyntaxAndProtocol);
         Run("SecurityPolicy validates blocked sysvars, handles, bounding boxes, and local file paths", TestSecurityPolicy);
         Run("GatewayToolCatalog exposes unique endpoints, valid undo kinds, and agent guide", TestGatewayToolCatalog);
@@ -371,6 +373,73 @@ internal static class Program
 
         var unknown = CommandLineState.NotRead(1000);
         AssertEqual(CommandLineState.Unknown, unknown.State, "NotRead uses Unknown state");
+    }
+
+    private static void TestCommandLineStateLispCallback()
+    {
+        AssertTrue(CommandLineState.FromLispCallback(0, "") is null, "Idle CMDACTIVE 0 returns null");
+        AssertTrue(
+            CommandLineState.FromLispCallback(CommandLineState.LispActiveBit, "") is null,
+            "LispActiveBit alone inside [LispFunction] callback reports idle");
+
+        var activeCmd = CommandLineState.FromLispCallback(CommandLineState.LispActiveBit | 1, "LINE");
+        AssertTrue(activeCmd is not null, "Active command alongside LispActiveBit still reports pending");
+        AssertEqual(CommandLineState.Pending, activeCmd!.State, "Pending state");
+        AssertEqual("LINE", activeCmd.PendingCommand, "Command name preserved");
+        AssertEqual(1, activeCmd.CmdActive, "LispActiveBit masked from CmdActive");
+
+        var dialog = CommandLineState.FromLispCallback(CommandLineState.LispActiveBit | CommandLineState.DialogBit | 1, "PLOT");
+        AssertTrue(dialog is not null && dialog.Hint.Contains("dialog", StringComparison.OrdinalIgnoreCase), "Dialog bit preserved after masking LispActiveBit");
+        AssertEqual(CommandLineState.DialogBit | 1, dialog!.CmdActive, "Dialog and command bits preserved");
+    }
+
+    private static void TestWakeCoalescer()
+    {
+        var gate = new WakeCoalescer();
+        int invocations = 0;
+
+        AssertTrue(!gate.IsPending, "Initially not pending");
+        AssertTrue(gate.TrySignal(() => { invocations++; return true; }), "First signal fires");
+        AssertTrue(gate.IsPending, "Marked pending after successful signal");
+        AssertEqual(1, invocations, "Signal delegate invoked once");
+
+        AssertTrue(!gate.TrySignal(() => { invocations++; return true; }), "Second signal coalesced while pending");
+        AssertEqual(1, invocations, "Coalesced signal does not invoke delegate");
+
+        gate.Reset();
+        AssertTrue(!gate.IsPending, "Not pending after Reset");
+
+        AssertTrue(!gate.TrySignal(() => { invocations++; return false; }), "Failed signal returns false");
+        AssertTrue(!gate.IsPending, "Failed signal clears pending flag for retry");
+        AssertEqual(2, invocations, "Failed signal invoked delegate");
+
+        AssertThrows<InvalidOperationException>(
+            () => gate.TrySignal(() => { invocations++; throw new InvalidOperationException("boom"); }),
+            "Exception propagates from signal");
+        AssertTrue(!gate.IsPending, "Exception clears pending flag for retry");
+        AssertEqual(3, invocations, "Throwing signal invoked delegate");
+
+        // Concurrent burst should invoke signal exactly once until Reset.
+        int burstInvocations = 0;
+        var startGate = new System.Threading.ManualResetEventSlim(false);
+        var tasks = new Task[8];
+        for (int i = 0; i < tasks.Length; i++)
+        {
+            tasks[i] = Task.Run(() =>
+            {
+                startGate.Wait();
+                gate.TrySignal(() =>
+                {
+                    System.Threading.Interlocked.Increment(ref burstInvocations);
+                    return true;
+                });
+            });
+        }
+
+        startGate.Set();
+        Task.WaitAll(tasks);
+        AssertEqual(1, burstInvocations, "Concurrent burst coalesces to a single signal");
+        AssertTrue(gate.IsPending, "Pending remains set after burst");
     }
 
     private static void TestLispSyntaxAndProtocol()

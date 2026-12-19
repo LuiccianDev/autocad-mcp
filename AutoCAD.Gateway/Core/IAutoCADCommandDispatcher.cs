@@ -19,4 +19,11 @@ public interface IAutoCADCommandDispatcher
     /// <param name="expectedDocument">Document verified writable at enqueue time.</param>
     /// <param name="command">Command string or script to execute.</param>
     void EnqueueCommand(Document expectedDocument, string command);
+
+    /// <summary>
+    /// Dispatches a command string immediately on AutoCAD's main UI thread against a validated <paramref name="document"/>.
+    /// </summary>
+    /// <param name="document">Document already verified writable on the main thread.</param>
+    /// <param name="command">Command string or script to execute.</param>
+    void DispatchCommand(Document document, string command);
 }

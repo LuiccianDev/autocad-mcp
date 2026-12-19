@@ -423,7 +423,7 @@ public sealed class RequestRouter
         await Acad.RunOnDocumentAsync((doc, session) =>
         {
             Acad.ValidateWritable(doc, session, requireIdle: false);
-            _dispatcher.EnqueueCommand(doc, command);
+            _dispatcher.DispatchCommand(doc, command);
             return true;
         }).ConfigureAwait(false);
 
