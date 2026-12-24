@@ -5,8 +5,10 @@ import json
 import os
 import threading
 import time
+
 import httpx
 import pytest
+
 from autocad_mcp.client import AutoCADGatewayClient, discover_live_instance, is_pid_alive
 from autocad_mcp.server import mcp
 
@@ -165,7 +167,7 @@ def test_gateway_client_default_configuration(tmp_path, monkeypatch):
     monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
 
     client = AutoCADGatewayClient(instance_dir=tmp_path)
-    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.base_url == ""
     assert client.token == ""
     get_headers = client._headers(include_content_type=False)
     assert "X-Gateway-Token" not in get_headers
@@ -200,7 +202,7 @@ async def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkey
     assert found["pid"] == 200
 
     client = AutoCADGatewayClient(instance_dir=tmp_path)
-    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.base_url == ""
     assert client.token == ""
     assert client._cached_conn is None
 
@@ -237,7 +239,7 @@ def test_gateway_client_lazy_init_avoids_import_time_discovery(tmp_path, monkeyp
     client = AutoCADGatewayClient(instance_dir=tmp_path)
     assert calls == 0
     assert client._cached_conn is None
-    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.base_url == ""
     assert client.token == ""
     assert client.DISCOVERY_CACHE_TTL_SEC == 30.0
 
@@ -386,8 +388,8 @@ def test_gateway_client_environment_overrides_and_validation(tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_client_http_headers_and_ping_encoding(monkeypatch, tmp_path):
-    from autocad_mcp.server import get_surface_elevation, ping_gateway
     import autocad_mcp.server as srv
+    from autocad_mcp.server import get_surface_elevation, ping_gateway
 
     called_endpoints = []
 
@@ -430,8 +432,8 @@ async def test_client_http_headers_and_ping_encoding(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_purge_and_clean_alias_parity(monkeypatch):
-    from autocad_mcp.server import purge_and_audit_drawing, clean_and_purge_drawing
     import autocad_mcp.server as srv
+    from autocad_mcp.server import clean_and_purge_drawing, purge_and_audit_drawing
 
     executed_commands = []
 
@@ -455,8 +457,8 @@ async def test_purge_and_clean_alias_parity(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_evaluate_lisp_uses_sync_bridge_and_clamps_timeout(monkeypatch):
-    from autocad_mcp.server import calculate_polygon_area, evaluate_lisp, execute_lisp
     import autocad_mcp.server as srv
+    from autocad_mcp.server import calculate_polygon_area, evaluate_lisp, execute_lisp
 
     posts = []
 
@@ -483,6 +485,7 @@ async def test_evaluate_lisp_uses_sync_bridge_and_clamps_timeout(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_phase3_native_payloads_and_security_guards(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.server import (
         activate_document,
         close_document,
@@ -494,7 +497,6 @@ async def test_phase3_native_payloads_and_security_guards(monkeypatch):
         query_entities,
         set_system_variable,
     )
-    import autocad_mcp.server as srv
 
     posts = []
 
@@ -613,6 +615,7 @@ async def test_phase4_catalog_and_guide_tools(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_phase5_drafting_blocks_plotting_and_civil3d_tools(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.server import (
         capture_screenshot,
         create_dimension,
@@ -625,7 +628,6 @@ async def test_phase5_drafting_blocks_plotting_and_civil3d_tools(monkeypatch):
         sample_civil3d_cross_section,
         set_block_attributes,
     )
-    import autocad_mcp.server as srv
 
     posts = []
     gets = []
@@ -808,9 +810,9 @@ async def test_phase6_security_regressions(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_phase6_parity_and_payload_regressions(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.cad_math import build_batch_geometry_lisp
     from autocad_mcp.server import configure_layout_page, create_dimension, export_pdf, modify_entity
-    import autocad_mcp.server as srv
 
     posts = []
     cmds = []
@@ -858,7 +860,13 @@ async def test_phase6_parity_and_payload_regressions(monkeypatch):
 async def test_v250_security_hardening_regressions():
     from autocad_mcp.compound import dispatch_compound_action
     from autocad_mcp.policy import parse_json_value, parse_string_list_strict
-    from autocad_mcp.server import configure_layout_page, create_layout, create_table, execute_batch_commands, export_pdf
+    from autocad_mcp.server import (
+        configure_layout_page,
+        create_layout,
+        create_table,
+        execute_batch_commands,
+        export_pdf,
+    )
     from autocad_mcp.tool_mode import catalog
 
     nan_list, nan_err = parse_json_value("[NaN, Infinity]", list, "pts")
@@ -894,6 +902,7 @@ async def test_v250_security_hardening_regressions():
 
 @pytest.mark.asyncio
 async def test_v260_native_tools_and_unified_outputs(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.server import (
         configure_layout_page,
         create_layout,
@@ -905,7 +914,6 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
         save_drawing,
         set_layer_state,
     )
-    import autocad_mcp.server as srv
 
     posts = []
 
@@ -995,9 +1003,9 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_plot_device_validation(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.policy import is_safe_plot_device_name
     from autocad_mcp.server import configure_layout_page, configure_layout_sheet
-    import autocad_mcp.server as srv
 
     for valid in (
         "DWG To PDF.pc3",
@@ -1088,8 +1096,8 @@ async def test_plot_device_validation(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_console_only_edit_guard_and_blocked_command_responses(monkeypatch):
-    from autocad_mcp.server import allow_edit_document, execute_command
     import autocad_mcp.server as srv
+    from autocad_mcp.server import allow_edit_document, execute_command
 
     async def mock_post_json(endpoint: str, payload: dict, timeout: float = 30.0):
         if endpoint == "session/allow-edit":
@@ -1299,7 +1307,7 @@ def test_discover_live_instance_stale_reused_pid_and_fallbacks(tmp_path):
     assert found_custom_alive is not None
     assert found_custom_alive["pid"] == 200
 
-    # Descriptor without started_utc uses mtime for sorting and does not trigger stale-PID check.
+    # Descriptor without valid started_utc is rejected so PID reuse checks cannot be bypassed.
     no_started_dir = tmp_path / "no_started"
     no_started_dir.mkdir()
     (no_started_dir / "400.json").write_text(
@@ -1312,15 +1320,15 @@ def test_discover_live_instance_stale_reused_pid_and_fallbacks(tmp_path):
         pid_alive_fn=lambda pid: pid == 400,
         process_start_time_fn=lambda pid: called_start_check.append(pid) or datetime(2099, 1, 1, tzinfo=timezone.utc),
     )
-    assert found_no_started is not None
-    assert found_no_started["pid"] == 400
+    assert found_no_started is None
     assert called_start_check == []
 
 
 def test_process_start_time_helpers_windows_and_linux():
-    from datetime import datetime, timezone
     import os
     import sys
+    from datetime import datetime, timezone
+
     from autocad_mcp.client import (
         _filetime_to_utc,
         _get_process_start_time_utc,
@@ -1452,8 +1460,15 @@ async def test_post_retries_once_on_stale_keepalive_disconnect_only(tmp_path, mo
     monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", make_patched_client(stale_handler))
     client = AutoCADGatewayClient(port=5055, token="t-retry", instance_dir=tmp_path)
     try:
+        # POST must never retry on RemoteProtocolError to avoid replaying non-idempotent mutations.
         res = json.loads(await client.post_json("entities/create", {"type": "line"}))
-        assert res["ok"] is True
+        assert res["ok"] is False
+        assert stale_calls == 1
+
+        # GET retries once on stale keep-alive disconnect and succeeds.
+        stale_calls = 0
+        get_res = json.loads(await client.get_context("_ping"))
+        assert get_res["ok"] is True
         assert stale_calls == 2
     finally:
         await client.aclose()
@@ -1570,3 +1585,80 @@ async def test_python_client_reuses_single_keepalive_tcp_connection(tmp_path):
         await client.aclose()
         server.close()
         await server.wait_closed()
+
+
+def test_expanded_blocked_system_variables():
+    from autocad_mcp.policy import is_blocked_sysvar
+
+    for name in (
+        "MTEXTED",
+        "SECUREREMOTEACCESS",
+        "LOGFILEPATH",
+        "ACTPATH",
+        "ACTRECPATH",
+        "XLOADPATH",
+        "FONTALT",
+        "FONTMAP",
+        "DCTCUST",
+        "DCTMAIN",
+        "TOOLPALETTEPATH",
+        "INETLOCATION",
+        "SYSMON",
+        "HPMAXLINES",
+        "PROXYNOTICE",
+        "DWGCHECK",
+        "SDI",
+        "STARTUP",
+        "NOMUTT",
+        "XLOADCTL",
+        "LISPSYS",
+        "REMEMBERFOLDERS",
+        "HYPERLINKBASE",
+    ):
+        assert is_blocked_sysvar(name), f"Expected {name} to be blocked"
+        assert is_blocked_sysvar(f"_.{name.lower()}"), f"Expected prefixed {name} to be blocked"
+
+
+@pytest.mark.asyncio
+async def test_no_fallback_to_default_port_5055_when_no_live_instance(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+    monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "static-secret-token")
+
+    called = False
+
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        raise AssertionError("Must not connect to default port 5055 without a discovered instance")
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(fail_transport)
+    monkeypatch.setattr(
+        "autocad_mcp.client.httpx.AsyncClient",
+        lambda *args, **kwargs: orig_async_client(*args, transport=transport, **kwargs),
+    )
+
+    client = AutoCADGatewayClient(instance_dir=tmp_path)
+    try:
+        res = json.loads(await client.ping())
+        assert res["ok"] is False
+        assert res["error"]["code"] == "gateway_unreachable"
+        assert called is False
+        post_res = json.loads(await client.post_json("execute", {"command": "_.REGEN\n"}))
+        assert post_res["ok"] is False
+        assert post_res["error"]["code"] == "gateway_unreachable"
+        assert called is False
+    finally:
+        await client.aclose()
+
+
+def test_parse_lineweight_arg_handles_extreme_float_without_overflow():
+    from autocad_mcp.policy import parse_lineweight_arg
+
+    val, err = parse_lineweight_arg(1e308)
+    assert val is None
+    assert err is not None and "Unsupported numeric lineweight" in err
+
+
+

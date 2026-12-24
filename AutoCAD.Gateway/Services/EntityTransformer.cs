@@ -93,11 +93,20 @@ internal static class EntityTransformer
                 : new Dictionary<ObjectId, BlockTableRecord>();
 
             var targets = new List<(Entity Source, BlockTableRecord Owner)>(ids.Count);
+            long cloneCost = 0;
             foreach (ObjectId id in ids)
             {
                 if (tr.GetObject(id, OpenMode.ForRead, false) is not Entity src)
                 {
                     throw new AcadGatewayException("bad_argument", $"Handle '{id.Handle}' is not a top-level drawing entity.");
+                }
+
+                cloneCost += EstimateCloneComplexity(src);
+                if (maxResultHandles.HasValue && cloneCost > maxResultHandles.Value)
+                {
+                    throw new AcadGatewayException(
+                        "bad_argument",
+                        $"Batch clone operations exceeded cumulative complexity budget of {SecurityPolicy.MaxGeometryVertices}.");
                 }
 
                 ObjectId ownerId = src.BlockId;
@@ -235,4 +244,11 @@ internal static class EntityTransformer
         double dz = DatabaseHelpers.GetFiniteDoubleOpt(spec, "dz") ?? 0.0;
         return new Vector3d(dx, dy, dz);
     }
+
+    private static long EstimateCloneComplexity(Entity src) => src switch
+    {
+        Polyline pl => Math.Max(1, pl.NumberOfVertices),
+        BlockReference br => Math.Max(1, br.AttributeCollection.Count + 1),
+        _ => 1,
+    };
 }

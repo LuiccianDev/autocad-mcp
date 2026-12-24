@@ -222,19 +222,33 @@ internal static class OffloadAndRegenTests
             AssertEqual("not_found", notFound.ErrorCode, "Preserves not_found error code");
             AssertTrue(!Directory.Exists(missingDir), "Does not create missing directory when createDirectories=false");
 
-            // 6. Missing parent directory with createDirectories=true -> creates directory and invokes reparse validator.
-            bool reparseChecked = false;
+            // 6. Missing parent directory with createDirectories=true -> creates directory and invokes reparse validator before and after.
+            int reparseChecks = 0;
             SaveTargetProbeResult created = GatewayIoHelpers.PrepareSaveTarget(
                 missingTarget,
                 isInPlace: false,
                 overwrite: false,
                 editGuardBlocked: false,
                 createDirectories: true,
-                validateReparsePoints: _ => reparseChecked = true);
+                validateReparsePoints: _ => reparseChecks++);
             AssertTrue(created.Succeeded, "Missing parent succeeds when createDirectories=true");
             AssertTrue(!created.Existed, "New file reports existed=false");
             AssertTrue(Directory.Exists(missingDir), "Creates missing parent directory");
-            AssertTrue(reparseChecked, "Invokes reparse-point check after creating directory");
+            AssertEqual(2, reparseChecks, "Invokes reparse-point check both before and after creating directory");
+
+            // 7. Failing pre-check aborts before creating missing parent directory.
+            string blockedDir = Path.Combine(tempDir, "blocked_nested");
+            string blockedTarget = Path.Combine(blockedDir, "plan.dwg");
+            AssertThrows<InvalidOperationException>(
+                () => GatewayIoHelpers.PrepareSaveTarget(
+                    blockedTarget,
+                    isInPlace: false,
+                    overwrite: false,
+                    editGuardBlocked: false,
+                    createDirectories: true,
+                    validateReparsePoints: _ => throw new InvalidOperationException("reparse blocked")),
+                "Pre-create reparse check aborts PrepareSaveTarget");
+            AssertTrue(!Directory.Exists(blockedDir), "Does not create directory when pre-check fails");
         }
         finally
         {

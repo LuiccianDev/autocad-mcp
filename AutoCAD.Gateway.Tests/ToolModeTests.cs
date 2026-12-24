@@ -662,7 +662,8 @@ internal static class ToolModeTests
                     if (modeValue == "compound")
                     {
                         var ctxTool = tools.First(t => t.GetProperty("name").GetString() == "autocad_context");
-                        AssertTrue(ctxTool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), "STDIO tools/list exposes readOnlyHint=true for autocad_context");
+                        AssertTrue(!ctxTool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), "STDIO tools/list exposes readOnlyHint=false for autocad_context");
+                        AssertTrue(ctxTool.GetProperty("annotations").GetProperty("openWorldHint").GetBoolean(), "STDIO tools/list exposes openWorldHint=true for autocad_context");
                     }
                 }
 
@@ -1265,7 +1266,7 @@ internal static class ToolModeTests
 
         var csBlocked = ExtractQuotedStrings(csSecPolicySrc, @"BlockedSystemVariables\s*=\s*\[(.*?)\];", "C# BlockedSystemVariables");
         var pyBlocked = ExtractQuotedStrings(pyPolicySrc, @"BLOCKED_SYSTEM_VARIABLES\s*=\s*frozenset\(\{(.*?)\}\)", "Python BLOCKED_SYSTEM_VARIABLES");
-        AssertEqual(19, csBlocked.Count, "C# BlockedSystemVariables has 19 entries");
+        AssertEqual(42, csBlocked.Count, "C# BlockedSystemVariables has 42 entries");
         AssertTrue(csBlocked.SetEquals(pyBlocked), "C# BlockedSystemVariables matches Python BLOCKED_SYSTEM_VARIABLES");
     }
 

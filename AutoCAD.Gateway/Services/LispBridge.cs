@@ -35,6 +35,10 @@ public static class LispBridge
 
     private static readonly ConcurrentDictionary<string, PendingRequest> Requests = new();
     private static readonly SemaphoreSlim EvaluationGate = new(1, 1);
+    private static int _evaluatingCount;
+
+    /// <summary>Returns true while a Gateway AutoLISP evaluation is currently active.</summary>
+    public static bool IsEvaluating => Volatile.Read(ref _evaluatingCount) > 0;
 
     /// <summary>Supplies wrapped AutoLISP source text to the active AutoCAD evaluation wrapper.</summary>
     [LispFunction("acad-mcp-source")]
@@ -116,21 +120,23 @@ public static class LispBridge
             throw new AcadGatewayException("invalid_path", pathErr ?? "Invalid AutoLISP file path.");
         }
 
+        // Verify Edit Guard / writability before probing local disk to avoid file-existence and syntax oracles.
+        await MainThread.InvokeAsync(() =>
+        {
+            Document doc = Acad.ActiveDocument;
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
+            Acad.ValidateWritable(doc, session, requireIdle: false);
+            return true;
+        }, Math.Min(GatewayProtocol.ClampLispTimeoutMs(timeoutMs), 5000), cancellationToken).ConfigureAwait(false);
+
         DatabaseHelpers.EnsureNoReparsePoints(normPath);
         if (!File.Exists(normPath))
         {
             throw new AcadGatewayException("not_found", $"AutoLISP file not found: '{normPath}'.");
         }
 
-        long fileLength = new FileInfo(normPath).Length;
-        if (fileLength > GatewayProtocol.MaxBodyBytes)
-        {
-            throw new AcadGatewayException(
-                "bad_argument",
-                $"AutoLISP file '{normPath}' ({fileLength} bytes) exceeds maximum size ({GatewayProtocol.MaxBodyBytes} bytes).");
-        }
-
-        string source = await File.ReadAllTextAsync(normPath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        string source = await ReadBoundedUtf8FileAsync(normPath, GatewayProtocol.MaxBodyBytes, cancellationToken)
+            .ConfigureAwait(false);
         if (source.Length > 0 && source[0] == '\uFEFF')
         {
             source = source[1..];
@@ -144,6 +150,44 @@ public static class LispBridge
 
         LispEvalResult res = await EvalAsync(source, timeoutMs, cancellationToken).ConfigureAwait(false);
         return res with { FilePath = normPath };
+    }
+
+    private static async Task<string> ReadBoundedUtf8FileAsync(
+        string normPath,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        using var fs = new FileStream(
+            normPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 16 * 1024,
+            options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+
+        while (true)
+        {
+            int read = await fs.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"AutoLISP file '{normPath}' exceeds maximum size ({maxBytes} bytes).");
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
     }
 
     /// <summary>
@@ -183,6 +227,7 @@ public static class LispBridge
         string token = "amcp" + Guid.NewGuid().ToString("N");
         var pending = new PendingRequest(wrappedSource);
         Requests[token] = pending;
+        Interlocked.Increment(ref _evaluatingCount);
         string documentName = string.Empty;
 
         try
@@ -258,6 +303,7 @@ public static class LispBridge
         }
         finally
         {
+            Interlocked.Decrement(ref _evaluatingCount);
             Requests.TryRemove(token, out _);
             EvaluationGate.Release();
         }

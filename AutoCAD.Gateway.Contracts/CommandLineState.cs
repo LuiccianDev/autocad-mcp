@@ -16,6 +16,9 @@ public sealed record CommandLineState(
     /// <summary>Command-line state could not be read within the bounded wait.</summary>
     public const string Unknown = "unknown";
 
+    /// <summary>CMDACTIVE bit indicating an active script execution.</summary>
+    public const int ScriptActiveBit = 4;
+
     /// <summary>CMDACTIVE bit indicating an open modal dialog that Ctrl+C cannot dismiss.</summary>
     public const int DialogBit = 8;
 

@@ -52,9 +52,11 @@ AI_SHOW_CONFIG
    AI_GENERATE_TOKEN
    AI_SET_TOKEN
    ```
-4. Or synchronize your local environment using:
+4. Or configure/clear your local environment token safely (without plaintext CLI arguments) using:
    ```powershell
-   .\scripts\set-gateway-token.ps1 -GenerateNew
+   .\scripts\set-gateway-token.ps1
+   .\scripts\set-gateway-token.ps1 -Prompt -Persist
+   .\scripts\set-gateway-token.ps1 -Clear -Persist
    ```
 
 ---

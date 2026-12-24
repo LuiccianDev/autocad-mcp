@@ -99,6 +99,29 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
     /// </summary>
     public static (Uri BaseUri, string Token) ResolveEndpoint(string? instanceDirectory = null)
     {
+        if (!TryResolveEndpoint(out Uri? baseUri, out string token, instanceDirectory) || baseUri is null)
+        {
+            throw new InvalidOperationException(
+                "No live AutoCAD Gateway instance discovered. Start AutoCAD and run AI_START_SERVER, or set AUTOCAD_GATEWAY_URL / AUTOCAD_GATEWAY_PORT explicitly.");
+        }
+
+        return (baseUri, token);
+    }
+
+    /// <summary>
+    /// Attempts to resolve the loopback Gateway endpoint and token without falling back to an unverified default port.
+    /// Returns <see langword="false"/> when no explicit URL/port is configured and no live instance descriptor exists.
+    /// </summary>
+    public static bool TryResolveEndpoint(out Uri? baseUri, out string token, string? instanceDirectory = null)
+    {
+        (Uri? resolvedUri, string resolvedToken) = ResolveEndpointCore(instanceDirectory);
+        baseUri = resolvedUri;
+        token = resolvedToken;
+        return baseUri is not null;
+    }
+
+    private static (Uri? BaseUri, string Token) ResolveEndpointCore(string? instanceDirectory = null)
+    {
         string? envUrl = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_URL");
         string? envPort = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_PORT");
         string? envToken = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN");
@@ -174,10 +197,12 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                 : InstanceDiscovery.FindNewestLive(instanceDirectory);
         }
 
-        Uri finalUri = explicitUri ?? (live is not null
-            ? new Uri($"http://127.0.0.1:{live.Port}/", UriKind.Absolute)
-            : new Uri($"http://127.0.0.1:{GatewayProtocol.DefaultPort}/", UriKind.Absolute));
+        if (explicitUri is null && live is null)
+        {
+            return (null, string.Empty);
+        }
 
+        Uri finalUri = explicitUri ?? new Uri($"http://127.0.0.1:{live!.Port}/", UriKind.Absolute);
         string token = explicitToken ?? (live?.Token ?? string.Empty);
 
         return (finalUri, token);
@@ -244,9 +269,11 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
             "|",
             Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_PORT") ?? string.Empty,
             "|",
-            Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN") ?? string.Empty);
+            Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN") ?? string.Empty,
+            "|",
+            Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_INSTANCE_DIR") ?? string.Empty);
 
-    private (Uri BaseUri, string Token) GetCachedOrResolveEndpoint(bool forceRefresh)
+    private (Uri? BaseUri, string Token) GetCachedOrResolveEndpoint(bool forceRefresh)
     {
         string envKey = BuildEnvCacheKey();
         lock (CacheGate)
@@ -260,12 +287,20 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                 return (_cachedUri, _cachedToken);
             }
 
-            (Uri baseUri, string token) resolved = ResolveEndpoint();
+            if (!TryResolveEndpoint(out Uri? baseUri, out string token) || baseUri is null)
+            {
+                _cachedUri = null;
+                _cachedToken = string.Empty;
+                _cachedEnvKey = string.Empty;
+                _cachedAtTicks = 0;
+                return (null, string.Empty);
+            }
+
             _cachedEnvKey = envKey;
-            _cachedUri = resolved.baseUri;
-            _cachedToken = resolved.token;
+            _cachedUri = baseUri;
+            _cachedToken = token;
             _cachedAtTicks = Stopwatch.GetTimestamp();
-            return resolved;
+            return (baseUri, token);
         }
     }
 
@@ -310,7 +345,7 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            Uri baseUri;
+            Uri? baseUri;
             string token;
             try
             {
@@ -320,6 +355,14 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
             {
                 InvalidateDiscoveryCache();
                 return ErrorEnvelope("config_error", ex.Message);
+            }
+
+            if (baseUri is null)
+            {
+                return ErrorEnvelope(
+                    "gateway_unreachable",
+                    "No live AutoCAD Gateway instance discovered. Start AutoCAD and run AI_START_SERVER, or set AUTOCAD_GATEWAY_URL / AUTOCAD_GATEWAY_PORT explicitly.",
+                    hint: "Start AutoCAD and run AI_START_SERVER, then retry ping_gateway.");
             }
 
             lastUri = baseUri;

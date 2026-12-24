@@ -56,6 +56,7 @@ public sealed class GatewayCommands
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc == null) return;
         Editor ed = doc.Editor;
+        if (!EnsureInteractiveConsoleInvocation(ed, "AI_STOP_SERVER")) return;
 
         try
         {
@@ -113,6 +114,7 @@ public sealed class GatewayCommands
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc == null) return;
         Editor ed = doc.Editor;
+        if (!EnsureInteractiveConsoleInvocation(ed, "AI_ALLOW_EDIT")) return;
 
         DocumentSession session = DocumentSessionManager.GetOrCreate(doc, markManaged: true);
         ed.WriteMessage($"\n>>> [EDIT GUARD] Drawing '{doc.Name}' is now UNLOCKED for Gateway edits (session {session.Id}).\n");
@@ -127,6 +129,7 @@ public sealed class GatewayCommands
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc == null) return;
         Editor ed = doc.Editor;
+        if (!EnsureInteractiveConsoleInvocation(ed, "AI_EDIT_GUARD")) return;
 
         bool next = !DocumentSessionManager.EditGuardEnabled;
         DocumentSessionManager.EditGuardEnabled = next;
@@ -143,6 +146,7 @@ public sealed class GatewayCommands
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc == null) return;
         Editor ed = doc.Editor;
+        if (!EnsureInteractiveConsoleInvocation(ed, "AI_RESTRICTED_MODE")) return;
 
         bool next = !DocumentSessionManager.RestrictedExecutionEnabled;
         DocumentSessionManager.RestrictedExecutionEnabled = next;
@@ -158,6 +162,7 @@ public sealed class GatewayCommands
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc == null) return;
         Editor ed = doc.Editor;
+        if (!EnsureInteractiveConsoleInvocation(ed, "AI_SET_TOKEN")) return;
 
         ed.WriteMessage("\n>>> [WARNING] Input is echoed in plaintext to the AutoCAD command history and log file. Prefer AI_GENERATE_TOKEN to mint a 256-bit token without echoing it.\n");
 
@@ -201,9 +206,36 @@ public sealed class GatewayCommands
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc == null) return;
         Editor ed = doc.Editor;
+        if (!EnsureInteractiveConsoleInvocation(ed, "AI_GENERATE_TOKEN")) return;
 
         string newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         ApplySessionToken(ed, newToken, "NEW SESSION TOKEN GENERATED AND APPLIED");
+    }
+
+    private static bool EnsureInteractiveConsoleInvocation(Editor ed, string commandName)
+    {
+        int cmdActive = 0;
+        try
+        {
+            object? raw = Autodesk.AutoCAD.ApplicationServices.Application.GetSystemVariable("CMDACTIVE");
+            cmdActive = Convert.ToInt32(raw, System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            // If CMDACTIVE cannot be read, fall back to Gateway in-flight flags.
+        }
+
+        if (!SecurityPolicy.IsInteractiveConsoleCommandAllowed(
+            cmdActive,
+            AutoCAD.Gateway.Services.LispBridge.IsEvaluating,
+            AutoCADCommandDispatcher.IsExecuteInFlight))
+        {
+            ed.WriteMessage(
+                $"\n>>> [SECURITY] '{commandName}' can only be run interactively from the AutoCAD command line (blocked during scripts, AutoLISP, or Gateway /execute).\n");
+            return false;
+        }
+
+        return true;
     }
 
     private static void ApplySessionToken(Editor ed, string newToken, string heading)

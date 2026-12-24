@@ -171,7 +171,6 @@ _READ_ONLY_TOOLS = frozenset({
     "get_drawing_extents",
     "get_selection_count",
     "list_blocks",
-    "capture_screenshot",
     "get_gateway_tools",
     "get_gateway_guide",
     "query_entities",
@@ -213,9 +212,15 @@ _DESTRUCTIVE_TOOLS = frozenset({
     "configure_drawing_units",
     "define_block",
     "transform_entities",
+    "modify_entity",
+    "set_block_attributes",
+    "set_layer_state",
+    "configure_layout_page",
+    "cancel_command",
 })
 
 _OPEN_WORLD_TOOLS = frozenset({
+    "capture_screenshot",
     "new_drawing",
     "save_drawing",
     "open_drawing",

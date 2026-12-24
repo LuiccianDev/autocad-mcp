@@ -35,14 +35,15 @@ To propose a new MCP tool or Civil 3D capability:
 
 ---
 
-## 🧪 Quick Diagnostic Verification
+## Quick Diagnostic Verification
 
-To verify Gateway connectivity and active token configuration:
+To verify Gateway connectivity against the active AutoCAD session (using automatic `{pid}.json` discovery for the ephemeral 256-bit session token):
 ```powershell
-$headers = @{ "X-Gateway-Token" = "luiccian-autocad-token-2027" }
-Invoke-RestMethod -Uri "http://localhost:5055/context/info" -Headers $headers
+.\examples\scripts\test_gateway.ps1
 ```
 This confirms:
-- The Gateway is listening on `http://localhost:5055/`.
-- The `X-Gateway-Token` is recognized.
-- AutoCAD is responding with active drawing metadata.
+- The Gateway is listening on loopback (`127.0.0.1:<port>`).
+- The active session `X-Gateway-Token` is recognized (`GET /_ping`).
+- AutoCAD is responding with active drawing metadata (`GET /context/info`).
+
+> **Note:** For manual requests, read the active port and token from `%LOCALAPPDATA%\AutoCAD.Gateway\instances\{pid}.json` rather than hardcoding static tokens.

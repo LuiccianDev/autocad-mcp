@@ -458,13 +458,17 @@ public static class InstanceDiscovery
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
                     out DateTime parsedStarted);
 
-                if (isProcessAlive is null && hasStartedUtc && IsStaleReusedPid(pid, parsedStarted))
+                if (!hasStartedUtc)
                 {
                     continue;
                 }
 
-                DateTime stamp = hasStartedUtc ? parsedStarted : File.GetLastWriteTimeUtc(file);
-                candidates.Add((stamp, desc));
+                if (isProcessAlive is null && IsStaleReusedPid(pid, parsedStarted))
+                {
+                    continue;
+                }
+
+                candidates.Add((parsedStarted, desc));
             }
             catch
             {

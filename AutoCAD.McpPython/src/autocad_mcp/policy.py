@@ -7,6 +7,7 @@ import math
 import ntpath
 import re
 from typing import Any
+
 from autocad_mcp.cad_math import (
     MAX_GEOMETRY_VERTICES,
     all_finite,
@@ -53,6 +54,7 @@ BLOCKED_SYSTEM_VARIABLES = frozenset({
     "TRUSTEDPATHS",
     "TRUSTEDDOMAINS",
     "SECURELOAD",
+    "SECUREREMOTEACCESS",
     "LEGACYCODESEARCH",
     "SAFEMODE",
     "ACAD",
@@ -61,14 +63,36 @@ BLOCKED_SYSTEM_VARIABLES = frozenset({
     "DEMANDLOAD",
     "LOGFILENAME",
     "LOGFILEMODE",
+    "LOGFILEPATH",
     "SAVEFILEPATH",
     "ACADLSPASDOC",
     "LISPINIT",
+    "LISPSYS",
     "FILEDIA",
     "CMDDIA",
     "SCRIPTCALL",
     "EXPERT",
     "QAFLAGS",
+    "MTEXTED",
+    "ACTPATH",
+    "ACTRECPATH",
+    "XLOADPATH",
+    "FONTALT",
+    "FONTMAP",
+    "DCTCUST",
+    "DCTMAIN",
+    "TOOLPALETTEPATH",
+    "INETLOCATION",
+    "SYSMON",
+    "HPMAXLINES",
+    "PROXYNOTICE",
+    "DWGCHECK",
+    "SDI",
+    "STARTUP",
+    "NOMUTT",
+    "XLOADCTL",
+    "REMEMBERFOLDERS",
+    "HYPERLINKBASE",
 })
 
 _RESERVED_DEVICE_NAMES = frozenset({
@@ -406,8 +430,20 @@ def _lineweight_from_number(value: float) -> tuple[str | None, str | None]:
             return None, "Layer lineweight cannot be ByLayer (-1) or ByBlock (-2)."
         if rounded > 2 and rounded in _LINEWEIGHT_DISPLAY_BY_ENUM:
             return _LINEWEIGHT_DISPLAY_BY_ENUM[rounded], None
-    hundredths = round(value * 100.0)
-    if abs(value * 100.0 - hundredths) < 1e-4 and hundredths in _LINEWEIGHT_DISPLAY_BY_ENUM:
+    try:
+        scaled = value * 100.0
+        if not math.isfinite(scaled):
+            return None, (
+                f"Unsupported numeric lineweight '{value}'. Expected 'default' (-3) or an ISO millimeter weight "
+                "(for example 0.05, 0.13, 0.25, 0.35, 0.50, 1.00, 2.11)."
+            )
+        hundredths = round(scaled)
+    except OverflowError:
+        return None, (
+            f"Unsupported numeric lineweight '{value}'. Expected 'default' (-3) or an ISO millimeter weight "
+            "(for example 0.05, 0.13, 0.25, 0.35, 0.50, 1.00, 2.11)."
+        )
+    if abs(scaled - hundredths) < 1e-4 and hundredths in _LINEWEIGHT_DISPLAY_BY_ENUM:
         return _LINEWEIGHT_DISPLAY_BY_ENUM[hundredths], None
     return None, (
         f"Unsupported numeric lineweight '{value}'. Expected 'default' (-3) or an ISO millimeter weight "

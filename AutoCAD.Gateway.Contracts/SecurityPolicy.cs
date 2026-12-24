@@ -20,6 +20,12 @@ public static class SecurityPolicy
     /// <summary>Maximum page size allowed per paginated entity query.</summary>
     public const int MaxQueryLimit = 500;
 
+    /// <summary>Maximum number of items permitted in <c>types</c> or <c>layers</c> query filter arrays.</summary>
+    public const int MaxQueryFilterItems = 256;
+
+    /// <summary>Maximum nesting depth allowed when defining blocks referencing other blocks.</summary>
+    public const int MaxBlockNestingDepth = 8;
+
     /// <summary>Maximum table rows permitted by <c>/drafting/table</c>.</summary>
     public const int MaxTableRows = 200;
 
@@ -152,6 +158,7 @@ public static class SecurityPolicy
         "TRUSTEDPATHS",
         "TRUSTEDDOMAINS",
         "SECURELOAD",
+        "SECUREREMOTEACCESS",
         "LEGACYCODESEARCH",
         "SAFEMODE",
         "ACAD",
@@ -160,14 +167,110 @@ public static class SecurityPolicy
         "DEMANDLOAD",
         "LOGFILENAME",
         "LOGFILEMODE",
+        "LOGFILEPATH",
         "SAVEFILEPATH",
         "ACADLSPASDOC",
         "LISPINIT",
+        "LISPSYS",
         "FILEDIA",
         "CMDDIA",
         "SCRIPTCALL",
         "EXPERT",
         "QAFLAGS",
+        "MTEXTED",
+        "ACTPATH",
+        "ACTRECPATH",
+        "XLOADPATH",
+        "FONTALT",
+        "FONTMAP",
+        "DCTCUST",
+        "DCTMAIN",
+        "TOOLPALETTEPATH",
+        "INETLOCATION",
+        "SYSMON",
+        "HPMAXLINES",
+        "PROXYNOTICE",
+        "DWGCHECK",
+        "SDI",
+        "STARTUP",
+        "NOMUTT",
+        "XLOADCTL",
+        "REMEMBERFOLDERS",
+        "HYPERLINKBASE",
+    ];
+
+    private static readonly HashSet<string> RestrictedModeAllowedSystemVariables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "INSUNITS",
+        "MEASUREMENT",
+        "LUNITS",
+        "LUPREC",
+        "AUNITS",
+        "AUPREC",
+        "ANGBASE",
+        "ANGDIR",
+        "LTSCALE",
+        "PSLTSCALE",
+        "MSLTSCALE",
+        "CELTSCALE",
+        "TEXTSIZE",
+        "CLAYER",
+        "CECOLOR",
+        "CELTYPE",
+        "CELWEIGHT",
+        "IMAGEFRAME",
+        "MAXACTVP",
+        "OSMODE",
+        "ORTHOMODE",
+        "GRIDMODE",
+        "SNAPMODE",
+        "PDMODE",
+        "PDSIZE",
+        "TILEMODE",
+        "LWDISPLAY",
+        "PLINEWID",
+        "PLINEGEN",
+        "FILLETRAD",
+        "CHAMFERA",
+        "CHAMFERB",
+        "MIRRTEXT",
+        "ATTMODE",
+        "ATTDIA",
+        "ATTREQ",
+        "ELEVATION",
+        "THICKNESS",
+        "VIEWMODE",
+        "CANNOSCALE",
+        "ANNOALLVISIBLE",
+        "FILLMODE",
+        "DRAGMODE",
+        "PICKBOX",
+        "APERTURE",
+        "LIMMIN",
+        "LIMMAX",
+        "UNITMODE",
+    };
+
+    private static readonly string[] BlockedExecuteLispForms =
+    [
+        "command",
+        "command-s",
+        "vl-cmdf",
+        "eval",
+        "apply",
+        "load",
+        "arxload",
+        "startapp",
+    ];
+
+    private static readonly char[] ExecuteTokenDelimiters =
+    [
+        ';', '(', ')', '"', '\'', '\x03', '\x1b',
+    ];
+
+    private static readonly char[] ExecuteTokenTrimChars =
+    [
+        '_', '.', '-', '\'', '+', '~', '\x03', '\x1b',
     ];
 
     private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
@@ -197,9 +300,8 @@ public static class SecurityPolicy
         string.Equals(rawValue?.Trim(), "1", StringComparison.Ordinal);
 
     /// <summary>
-    /// Returns true when a raw <c>/execute</c> command script contains a leading command token
-    /// targeting a Gateway control command (<c>AI_*</c>) after stripping whitespace, <c>_</c>,
-    /// <c>.</c>, <c>-</c>, <c>'</c>, and <c>\x03</c>.
+    /// Returns true when a raw <c>/execute</c> command script contains any token targeting a Gateway
+    /// control command (<c>AI_*</c>) or inline AutoLISP command/evaluation invocation syntax.
     /// </summary>
     public static bool IsBlockedExecuteCommand(string? command)
     {
@@ -208,23 +310,67 @@ public static class SecurityPolicy
             return false;
         }
 
-        string[] segments = command.Split(['\r', '\n', '\x03', ';'], StringSplitOptions.RemoveEmptyEntries);
-        foreach (string segment in segments)
+        // Check for inline AutoLISP command/eval invocations such as `(command "AI_EDIT_GUARD")`.
+        for (int i = 0; i < command.Length; i++)
         {
-            ReadOnlySpan<char> span = segment.AsSpan().Trim();
-            if (span.IsEmpty)
+            if (command[i] != '(')
             {
                 continue;
             }
 
-            int end = 0;
-            while (end < span.Length && !char.IsWhiteSpace(span[end]))
+            int j = i + 1;
+            while (j < command.Length && (char.IsWhiteSpace(command[j]) || command[j] < 0x20 || (command[j] >= 0x7F && command[j] <= 0x9F)))
             {
-                end++;
+                j++;
             }
 
-            ReadOnlySpan<char> token = span[..end].TrimStart(['_', '.', '-', '\'', '\x03']);
-            if (token.StartsWith("AI_", StringComparison.OrdinalIgnoreCase))
+            int start = j;
+            while (j < command.Length && !char.IsWhiteSpace(command[j]) && Array.IndexOf(ExecuteTokenDelimiters, command[j]) < 0)
+            {
+                j++;
+            }
+
+            if (j > start)
+            {
+                ReadOnlySpan<char> form = command.AsSpan(start, j - start).TrimStart(ExecuteTokenTrimChars);
+                if (form.StartsWith("c:ai_", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                foreach (string blockedForm in BlockedExecuteLispForms)
+                {
+                    if (form.Equals(blockedForm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Scan every token across all whitespace, control-character, and AutoCAD delimiter boundaries.
+        int idx = 0;
+        while (idx < command.Length)
+        {
+            while (idx < command.Length && IsExecuteSeparator(command[idx]))
+            {
+                idx++;
+            }
+
+            int tokenStart = idx;
+            while (idx < command.Length && !IsExecuteSeparator(command[idx]))
+            {
+                idx++;
+            }
+
+            if (idx <= tokenStart)
+            {
+                continue;
+            }
+
+            ReadOnlySpan<char> token = command.AsSpan(tokenStart, idx - tokenStart).TrimStart(ExecuteTokenTrimChars);
+            if (token.StartsWith("AI_", StringComparison.OrdinalIgnoreCase) ||
+                token.StartsWith("c:ai_", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -232,6 +378,18 @@ public static class SecurityPolicy
 
         return false;
     }
+
+    private static bool IsExecuteSeparator(char c) =>
+        char.IsWhiteSpace(c) || c < 0x20 || (c >= 0x7F && c <= 0x9F) || Array.IndexOf(ExecuteTokenDelimiters, c) >= 0;
+
+    /// <summary>
+    /// Returns true only when a Gateway console command (<c>AI_*</c>) is invoked interactively
+    /// from the AutoCAD command line (not from scripts, AutoLISP, or an in-flight <c>/execute</c> dispatch).
+    /// </summary>
+    public static bool IsInteractiveConsoleCommandAllowed(int cmdActive, bool lispEvaluating, bool executeInFlight) =>
+        (cmdActive & (CommandLineState.ScriptActiveBit | CommandLineState.LispActiveBit)) == 0 &&
+        !lispEvaluating &&
+        !executeInFlight;
 
     /// <summary>Returns true when <paramref name="name"/> is a security-sensitive AutoCAD system variable.</summary>
     /// <param name="name">System variable name.</param>
@@ -245,6 +403,69 @@ public static class SecurityPolicy
         string trimmed = name.Trim().TrimStart('_', '.');
         return BlockedSystemVariables.Any(blocked =>
             string.Equals(blocked, trimmed, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Returns true when <paramref name="name"/> is allowlisted for drawing-scoped mutation while
+    /// Restricted Mode is active.
+    /// </summary>
+    public static bool IsAllowedRestrictedModeSystemVariable(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || IsBlockedSystemVariable(name))
+        {
+            return false;
+        }
+
+        string trimmed = name.Trim().TrimStart('_', '.');
+        return RestrictedModeAllowedSystemVariables.Contains(trimmed) ||
+            trimmed.StartsWith("DIM", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Evaluates denylist, UNC/control-character string filtering, and Restricted Mode allowlisting
+    /// for <c>POST /sysvar</c>.
+    /// </summary>
+    public static GuardDecision EvaluateSetSystemVariableGuard(
+        string? name,
+        bool restrictedModeEnabled,
+        string? stringValue = null)
+    {
+        if (IsBlockedSystemVariable(name))
+        {
+            return GuardDecision.Deny(
+                "forbidden",
+                $"Modifying security-sensitive system variable '{name}' is blocked.");
+        }
+
+        if (stringValue is not null)
+        {
+            if (HasControlChars(stringValue))
+            {
+                return GuardDecision.Deny(
+                    "forbidden",
+                    $"System variable '{name}' value cannot contain control characters.");
+            }
+
+            string trimmedValue = stringValue.TrimStart();
+            if (trimmedValue.StartsWith(@"\\", StringComparison.Ordinal) ||
+                trimmedValue.StartsWith("//", StringComparison.Ordinal) ||
+                trimmedValue.StartsWith(@"\/", StringComparison.Ordinal) ||
+                trimmedValue.StartsWith(@"/\", StringComparison.Ordinal))
+            {
+                return GuardDecision.Deny(
+                    "forbidden",
+                    $"UNC or device-prefixed path values are blocked for system variable '{name}'.");
+            }
+        }
+
+        if (restrictedModeEnabled && !IsAllowedRestrictedModeSystemVariable(name))
+        {
+            return GuardDecision.Deny(
+                "restricted_mode",
+                $"Modifying system variable '{name}' is disabled while Restricted Mode is active. Only drawing-scoped drafting variables are permitted.");
+        }
+
+        return GuardDecision.Allow;
     }
 
     /// <summary>Validates that an AutoCAD symbol name (layer, block, style) is non-empty and free of illegal characters.</summary>
@@ -688,6 +909,9 @@ public static class SecurityPolicy
             }
         }
 
+        // Collect path components lexically from leaf to root, then probe top-down so a
+        // descendant beneath an ancestor symlink/junction is never dereferenced.
+        var components = new List<string>();
         string current = trimmed;
         if (string.IsNullOrEmpty(root) || !string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
         {
@@ -696,18 +920,7 @@ public static class SecurityPolicy
 
         while (!string.IsNullOrEmpty(current))
         {
-            if (IsReparsePointOrSymlink(current, out bool accessDenied))
-            {
-                error = $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.";
-                return false;
-            }
-
-            if (accessDenied)
-            {
-                error = $"Access denied inspecting path component '{current}' along '{fullPath}'.";
-                return false;
-            }
-
+            components.Add(current);
             string? parent = Path.GetDirectoryName(current);
             if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
             {
@@ -715,6 +928,22 @@ public static class SecurityPolicy
             }
 
             current = parent;
+        }
+
+        for (int i = components.Count - 1; i >= 0; i--)
+        {
+            string component = components[i];
+            if (IsReparsePointOrSymlink(component, out bool accessDenied))
+            {
+                error = $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.";
+                return false;
+            }
+
+            if (accessDenied)
+            {
+                error = $"Access denied inspecting path component '{component}' along '{fullPath}'.";
+                return false;
+            }
         }
 
         return true;
@@ -1006,6 +1235,48 @@ public static class SecurityPolicy
                     "edit_guard",
                     "Target drawing is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD before activating it via automation.");
             }
+        }
+
+        return GuardDecision.Allow;
+    }
+
+    /// <summary>
+    /// Evaluates Edit Guard and restricted mode rules for <c>POST /documents/close</c>.
+    /// </summary>
+    public static GuardDecision EvaluateCloseDocumentGuard(
+        bool editGuardEnabled,
+        bool restrictedModeEnabled,
+        bool isManaged)
+    {
+        if (restrictedModeEnabled && !isManaged)
+        {
+            return GuardDecision.Deny(
+                "restricted_mode",
+                "Closing an unmanaged drawing is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.");
+        }
+
+        if (editGuardEnabled && !isManaged)
+        {
+            return GuardDecision.Deny(
+                "edit_guard",
+                "Drawing is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD before closing via automation, or create a new drawing with new_drawing.");
+        }
+
+        return GuardDecision.Allow;
+    }
+
+    /// <summary>
+    /// Evaluates restricted mode rules for <c>POST /plotting/pdf</c>.
+    /// </summary>
+    public static GuardDecision EvaluatePlotPdfGuard(
+        bool restrictedModeEnabled,
+        bool createDirectories)
+    {
+        if (restrictedModeEnabled && createDirectories)
+        {
+            return GuardDecision.Deny(
+                "restricted_mode",
+                "Directory creation (create_directories=true) on PDF export is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.");
         }
 
         return GuardDecision.Allow;

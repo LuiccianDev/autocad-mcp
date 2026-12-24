@@ -61,10 +61,17 @@ public sealed class HttpGatewayServer
         }
     }
 
+    private const int MaxConcurrentOverloadRefusals = 8;
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan OverloadWriteTimeout = TimeSpan.FromSeconds(1);
+
     private readonly Lock _sync = new();
     private readonly SemaphoreSlim _connectionGate = new(
         GatewayProtocol.MaxConcurrentConnections,
         GatewayProtocol.MaxConcurrentConnections);
+    private readonly SemaphoreSlim _overloadGate = new(
+        MaxConcurrentOverloadRefusals,
+        MaxConcurrentOverloadRefusals);
     private readonly IAutoCADCommandDispatcher _dispatcher;
     private readonly IAutoCADContextReader _contextReader;
     private readonly RequestRouter _router;
@@ -337,7 +344,22 @@ public sealed class HttpGatewayServer
 
             if (!_connectionGate.Wait(0))
             {
-                _ = Task.Run(() => RejectOverloadedClientAsync(client, ct));
+                if (!_overloadGate.Wait(0))
+                {
+                    client.Dispose();
+                    continue;
+                }
+
+                try
+                {
+                    _ = Task.Run(() => RejectOverloadedClientAsync(client, ct));
+                }
+                catch
+                {
+                    _overloadGate.Release();
+                    client.Dispose();
+                }
+
                 continue;
             }
 
@@ -354,38 +376,52 @@ public sealed class HttpGatewayServer
         }
     }
 
-    private static async Task RejectOverloadedClientAsync(TcpClient client, CancellationToken ct)
+    private async Task RejectOverloadedClientAsync(TcpClient client, CancellationToken ct)
     {
-        using (client)
+        try
         {
-            try
+            using (client)
             {
-                client.NoDelay = true;
-                await using NetworkStream stream = client.GetStream();
-                await SendRefusalAsync(
-                    client.Client,
-                    stream,
-                    503,
-                    "service_unavailable",
-                    "Gateway connection limit reached. Retry shortly.",
-                    ct).ConfigureAwait(false);
+                try
+                {
+                    client.NoDelay = true;
+                    await using NetworkStream stream = client.GetStream();
+                    byte[] refusal = JsonSerializer.SerializeToUtf8Bytes(
+                        ToolEnvelope.Failure("service_unavailable", "Gateway connection limit reached. Retry shortly."),
+                        GatewayProtocol.WireJsonOptions);
+                    using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    writeTimeout.CancelAfter(OverloadWriteTimeout);
+                    await HttpWireCodec.WriteResponseAsync(stream, 503, refusal, writeTimeout.Token, keepAlive: false)
+                        .ConfigureAwait(false);
+                    try
+                    {
+                        client.Client.Shutdown(SocketShutdown.Send);
+                    }
+                    catch (SocketException)
+                    {
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Normal timeout or gateway shutdown
+                }
+                catch (IOException)
+                {
+                    // Client disconnected early
+                }
+                catch (SocketException)
+                {
+                    // Socket closed by peer
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceError("AutoCAD Gateway overload refusal error: {0}", ex);
+                }
             }
-            catch (OperationCanceledException)
-            {
-                // Normal timeout or gateway shutdown
-            }
-            catch (IOException)
-            {
-                // Client disconnected early
-            }
-            catch (SocketException)
-            {
-                // Socket closed by peer
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Trace.TraceError("AutoCAD Gateway overload refusal error: {0}", ex);
-            }
+        }
+        finally
+        {
+            _overloadGate.Release();
         }
     }
 
@@ -466,8 +502,12 @@ public sealed class HttpGatewayServer
                         if (!admission.Admitted)
                         {
                             byte[] refusal = JsonSerializer.SerializeToUtf8Bytes(admission.Refusal, GatewayProtocol.WireJsonOptions);
-                            await HttpWireCodec.WriteResponseAsync(stream, admission.Status, refusal, ct, keepAlive: false)
-                                .ConfigureAwait(false);
+                            using (var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                            {
+                                writeTimeout.CancelAfter(WriteTimeout);
+                                await HttpWireCodec.WriteResponseAsync(stream, admission.Status, refusal, writeTimeout.Token, keepAlive: false)
+                                    .ConfigureAwait(false);
+                            }
                             await HttpWireCodec.FinishRefusalAsync(client.Client, stream, MaxDrainBytes, DrainTimeout, ct)
                                 .ConfigureAwait(false);
                             return;
@@ -530,12 +570,16 @@ public sealed class HttpGatewayServer
 
                         var (statusCode, responseBody) = await _router.RouteRequestAsync(
                             method, path, query, bodyResult.Body, sessionPort).ConfigureAwait(false);
-                        await HttpWireCodec.WriteResponseAsync(
-                            stream,
-                            statusCode,
-                            Encoding.UTF8.GetBytes(responseBody),
-                            ct,
-                            keepAlive: keepAlive).ConfigureAwait(false);
+                        using (var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                        {
+                            writeTimeout.CancelAfter(WriteTimeout);
+                            await HttpWireCodec.WriteResponseAsync(
+                                stream,
+                                statusCode,
+                                Encoding.UTF8.GetBytes(responseBody),
+                                writeTimeout.Token,
+                                keepAlive: keepAlive).ConfigureAwait(false);
+                        }
 
                         if (!keepAlive)
                         {
@@ -576,7 +620,11 @@ public sealed class HttpGatewayServer
         CancellationToken ct)
     {
         byte[] refusal = JsonSerializer.SerializeToUtf8Bytes(ToolEnvelope.Failure(code, message), GatewayProtocol.WireJsonOptions);
-        await HttpWireCodec.WriteResponseAsync(stream, status, refusal, ct).ConfigureAwait(false);
+        using (var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            writeTimeout.CancelAfter(WriteTimeout);
+            await HttpWireCodec.WriteResponseAsync(stream, status, refusal, writeTimeout.Token).ConfigureAwait(false);
+        }
         await HttpWireCodec.FinishRefusalAsync(socket, stream, MaxDrainBytes, DrainTimeout, ct).ConfigureAwait(false);
     }
 }

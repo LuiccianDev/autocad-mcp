@@ -122,8 +122,8 @@ def __getattr__(name: str) -> Any:
 def _close_gateway_sync() -> None:
     try:
         asyncio.run(gateway.aclose())
-    except Exception:
-        pass
+    except (RuntimeError, OSError) as ex:
+        print(f"[autocad-mcp] Warning closing gateway client: {ex}", file=sys.stderr)
 
 
 def main() -> None:

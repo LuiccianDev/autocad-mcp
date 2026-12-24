@@ -1,90 +1,31 @@
-# AutoCAD MCP Server — Model Context Protocol Server (.NET 10)
+# AutoCAD MCP Server (.NET 10)
 
-**Version:** 2.5.0  
+**Version:** 2.7.0  
 **Target Framework:** .NET 10 (`net10.0`)  
 **Protocol:** Model Context Protocol (MCP v2.2)  
 **Transport:** STDIO (JSON-RPC)  
-**Backend:** Typed HTTP Client connecting to AutoCAD AI Gateway (`http://localhost:5055/`)  
-**Generated Binaries:** `AutoCAD.McpServer.dll` (portable managed assembly) and `AutoCAD.McpServer.exe` (Windows executable)
+**Backend:** Fail-closed HTTP/1.1 client discovering `AutoCAD.Gateway` via `%LOCALAPPDATA%\AutoCAD.Gateway\instances\{pid}.json`  
+**Generated Binaries:** `AutoCAD.McpServer.dll` (portable) and `AutoCAD.McpServer.exe` (Windows apphost)
 
 ---
 
-## 1. Overview & Purpose
+## 1. Overview
 
-The **AutoCAD MCP Server** is an implementation of the **Model Context Protocol (MCP)** specification in C# on .NET 10. It serves as the primary artificial intelligence interface enabling autonomous agents and LLM clients (such as Antigravity, Claude Desktop, Cursor, and VS Code) to inspect active AutoCAD 2027 / Civil 3D drawings and execute design operations cleanly and parametrically.
+`AutoCAD.McpServer` exposes **90 typed MCP tools across 10 domains** (76 canonical actions + 14 legacy aliases) to AI clients such as Antigravity, Claude Desktop, Cursor, and VS Code.
 
----
+- **Tool Exposure (`AUTOCAD_MCP_TOOL_MODE`):** `granular` (90 tools, default), `compound` (10 domain routers `autocad_context` through `autocad_execution`), or `core` (28 standalone tools).
+- **Output Format (`AUTOCAD_MCP_OUTPUT_FORMAT`):** `compact` (default, token-reduced summaries + full `structuredContent`) or `json` (raw JSON text).
+- **STDIO Safety:** Logging providers are cleared at startup (`builder.Logging.ClearProviders()`); diagnostics write strictly to `Console.Error` (`stderr`) so `stdout` stays reserved for JSON-RPC framing.
+- **Fail-Closed Discovery:** Automatically resolves live descriptors matching the current user (`started_utc` required). Returns `gateway_unreachable` without falling back to an unverified listener on port `5055` when no live descriptor or explicit `AUTOCAD_GATEWAY_URL`/`AUTOCAD_GATEWAY_PORT` is configured.
 
-## 2. Binaries (.dll vs .exe)
-
-When building this project with `dotnet build -c Release`, the .NET SDK outputs two primary files to `bin/Release/net10.0/`:
-
-1. **`AutoCAD.McpServer.dll` (Recommended & Portable):**  
-   The managed IL assembly containing all MCP server logic. Executed via the .NET runtime:
-   ```powershell
-   dotnet "AutoCAD.McpServer/bin/Release/net10.0/AutoCAD.McpServer.dll"
-   ```
-   **Advantages:** Portable across workspaces, compatible with IDE variables like `${workspaceFolder}`, and ensures execution on the .NET 10 runtime.
-
-2. **`AutoCAD.McpServer.exe` (Native Windows Executable):**  
-   The Windows apphost executable. Allows direct execution without prefixing `dotnet`.
+For complete schemas and tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), see [docs/TOOLS_REFERENCE.md](../docs/TOOLS_REFERENCE.md).
 
 ---
 
-## 3. Internal Architecture
+## 2. Client Configuration (Zero-Config Discovery)
 
-The server adheres to modern .NET 10 backend and MCP design patterns:
+Leave `AUTOCAD_GATEWAY_TOKEN` unset so the server discovers each AutoCAD session's ephemeral 256-bit token automatically:
 
-```
-[ MCP Client (Antigravity / Cursor / Claude) ]
-                 │
-                 │ JSON-RPC over STDIO
-                 ▼
-        [ AutoCAD.McpServer ]
-                 │
-                 ├── Program.cs (DI Container + McpServer Host)
-                 │
-                 ├── [ IAutoCADGatewayClient ] (Typed HttpClient with Timeout)
-                 │         │
-                 │         ▼ HTTP REST (Port 5055)
-                 │   [ AutoCAD AI Gateway ] ───> AutoCAD 2027 / Civil 3D
-                 │
-                 ├── [ ContextTools ]     ───> 8 Inspection & Vision Tools
-                 ├── [ DrawingTools ]     ───> 7 Parametric Geometry Tools
-                 ├── [ LayerTools ]       ───> 3 Layer Management Tools
-                 ├── [ MeasurementTools ] ───> 4 Local Geometry & Audit Tools
-                 ├── [ ExecutionTools ]   ───> 7 Command & AutoLISP Tools
-                 ├── [ PlottingTools ]    ───> 5 Layout & PDF Plotting Tools
-                 └── [ Civil3DTools ]     ───> 9 Autodesk Civil 3D Tools
-```
-
-### Architectural Highlights:
-1. **Strict `stdout` Silence:**  
-   `builder.Logging.ClearProviders()` is called during startup to prevent diagnostic text from corrupting the standard output stream (`Console.Out`), which is strictly reserved for JSON-RPC messages.
-2. **Dependency Injection (.NET DI):**  
-   The HTTP gateway client (`IAutoCADGatewayClient`) is registered via `AddHttpClient` with resilience handlers and injected directly into tool class constructors.
-3. **Modular Tool Segregation:**  
-   The 45 tools are organized into 7 cohesive classes across `Tools/`, each with dedicated responsibilities.
-
----
-
-## 4. MCP Tools Summary (45 Tools)
-
-For full parameter schemas, type definitions, and JSON-RPC examples, refer to [docs/TOOLS_REFERENCE.md](../docs/TOOLS_REFERENCE.md).
-
-- **ContextTools (8 tools):** `get_drawing_info`, `read_layers`, `read_objects`, `get_drawing_extents`, `read_texts`, `list_available_blocks`, `read_selection`, `capture_screen`.
-- **DrawingTools (8 tools):** `draw_batch_geometry`, `draw_line`, `draw_polyline`, `draw_rectangle`, `draw_circle`, `draw_arc`, `insert_text`, `insert_block`.
-- **LayerTools (3 tools):** `create_layer`, `set_current_layer`, `set_layer_state`.
-- **MeasurementTools (4 tools):** `measure_distance`, `calculate_polygon_area`, `clean_and_purge_drawing`, `regen_all`.
-- **ExecutionTools (8 tools):** `ping_autocad_gateway`, `execute_batch_commands`, `execute_command`, `execute_lisp`, `load_lisp_file`, `configure_drawing_environment`, `zoom_extents`, `save_drawing`.
-- **PlottingTools (5 tools):** `create_layout`, `configure_layout_sheet`, `create_viewport`, `insert_parametric_titleblock`, `export_pdf`.
-- **Civil3DTools (9 tools):** `check_civil3d_status`, `list_civil3d_surfaces`, `get_surface_elevation`, `list_civil3d_alignments`, `get_alignment_station_offset`, `get_station_coordinate`, `get_longitudinal_profile`, `create_civil3d_alignment`, `create_civil3d_surface`.
-
----
-
-## 5. Client Configuration Examples
-
-### Claude Desktop (`claude_desktop_config.json`)
 ```json
 {
   "mcpServers": {
@@ -94,24 +35,8 @@ For full parameter schemas, type definitions, and JSON-RPC examples, refer to [d
         "C:\\Path\\To\\autocad-mcp\\AutoCAD.McpServer\\bin\\Release\\net10.0\\AutoCAD.McpServer.dll"
       ],
       "env": {
-        "AUTOCAD_GATEWAY_TOKEN": "luiccian-autocad-token-2027"
-      }
-    }
-  }
-}
-```
-
-### Antigravity / Cursor / VS Code (`mcp_config.json`)
-```json
-{
-  "mcpServers": {
-    "autocad-mcp": {
-      "command": "dotnet",
-      "args": [
-        "${workspaceFolder}/AutoCAD.McpServer/bin/Release/net10.0/AutoCAD.McpServer.dll"
-      ],
-      "env": {
-        "AUTOCAD_GATEWAY_TOKEN": "luiccian-autocad-token-2027"
+        "AUTOCAD_MCP_TOOL_MODE": "compound",
+        "AUTOCAD_MCP_OUTPUT_FORMAT": "compact"
       }
     }
   }
@@ -120,14 +45,16 @@ For full parameter schemas, type definitions, and JSON-RPC examples, refer to [d
 
 ---
 
-## 6. Build Instructions
+## 3. Build & Launch
 
-Build the MCP Server individually:
 ```powershell
-dotnet build AutoCAD.McpServer/AutoCAD.McpServer.csproj -c Release
-```
-
-Or build the entire solution:
-```powershell
+# Build the entire solution (Release)
 .\scripts\build.ps1
+
+# Launch STDIO server with optional tool mode / output format
+.\scripts\start-mcp.ps1 -ToolMode compound -OutputFormat compact
+
+# Optional: pass a custom token safely via [SecureString] (never plaintext CLI args)
+$sec = Read-Host -AsSecureString "Gateway token"
+.\scripts\start-mcp.ps1 -GatewayToken $sec
 ```

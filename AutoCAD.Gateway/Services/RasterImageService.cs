@@ -37,12 +37,6 @@ public static class RasterImageService
             throw new AcadGatewayException("invalid_path", pathErr ?? "Invalid raster image path.");
         }
 
-        DatabaseHelpers.EnsureNoReparsePoints(normPath);
-        if (!File.Exists(normPath))
-        {
-            throw new AcadGatewayException("not_found", $"Raster image file not found: '{normPath}'.");
-        }
-
         Point3d position = DatabaseHelpers.ReadRequiredPoint3d(root, "position", "x", "y", "z");
         double? width = DatabaseHelpers.GetFiniteDoubleOpt(root, "width");
         double? height = DatabaseHelpers.GetFiniteDoubleOpt(root, "height");
@@ -83,6 +77,12 @@ public static class RasterImageService
 
         return Acad.Write(ctx =>
         {
+            DatabaseHelpers.EnsureNoReparsePoints(normPath);
+            if (!File.Exists(normPath))
+            {
+                throw new AcadGatewayException("not_found", $"Raster image file not found: '{normPath}'.");
+            }
+
             BlockTableRecord targetSpace = canonicalSpace == "paper" && !string.IsNullOrWhiteSpace(layoutName)
                 ? (BlockTableRecord)ctx.Tr.GetObject(
                     DatabaseHelpers.ResolvePaperSpaceId(ctx.Db, ctx.Tr, layoutName),

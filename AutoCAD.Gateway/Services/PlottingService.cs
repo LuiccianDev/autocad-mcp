@@ -72,6 +72,14 @@ public static class PlottingService
         bool overwrite = DatabaseHelpers.GetBoolOpt(root, "overwrite") ?? false;
         bool createDirectories = DatabaseHelpers.GetBoolOpt(root, "create_directories") ?? false;
 
+        GuardDecision plotGuard = SecurityPolicy.EvaluatePlotPdfGuard(
+            DocumentSessionManager.RestrictedExecutionEnabled,
+            createDirectories);
+        if (!plotGuard.Allowed)
+        {
+            throw new AcadGatewayException(plotGuard.ErrorCode!, plotGuard.ErrorMessage!);
+        }
+
         // Phase 1 (UI thread): validate document, writability, plot state, layout, and PlotInfo before touching disk.
         await MainThread.InCommandContextAsync(() =>
         {
@@ -121,6 +129,14 @@ public static class PlottingService
             DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
             Acad.ValidateWritable(doc, session, requireIdle: false, expectedRevision: expectedRevision);
 
+            GuardDecision plotGuardPhase3 = SecurityPolicy.EvaluatePlotPdfGuard(
+                DocumentSessionManager.RestrictedExecutionEnabled,
+                createDirectories);
+            if (!plotGuardPhase3.Allowed)
+            {
+                throw new AcadGatewayException(plotGuardPhase3.ErrorCode!, plotGuardPhase3.ErrorMessage!);
+            }
+
             if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
             {
                 throw new AcadGatewayException("busy", "Another AutoCAD plot job is currently in progress.");
@@ -138,8 +154,14 @@ public static class PlottingService
                     requestedStyle,
                     restoreLayoutIfChanged: false);
 
-            // Defensive reparse check immediately before PlotEngine writes output.
+            // Defensive reparse and overwrite checks immediately before PlotEngine writes output.
             DatabaseHelpers.EnsureNoReparsePoints(normPdf);
+            if (!overwrite && File.Exists(normPdf))
+            {
+                throw new AcadGatewayException(
+                    "already_exists",
+                    $"PDF file '{normPdf}' already exists. Pass overwrite=true to replace it.");
+            }
 
             using (psOverride)
             using (pi)

@@ -94,12 +94,23 @@ internal static class OutputProtocolTests
         var newDrawingSpec = ToolAnnotationPolicy.ResolveForTool("new_drawing");
         AssertTrue(!newDrawingSpec.Destructive && newDrawingSpec.OpenWorld, "new_drawing is open-world");
 
+        var screenshotSpec = ToolAnnotationPolicy.ResolveForTool("capture_screenshot");
+        AssertTrue(!screenshotSpec.ReadOnly && !screenshotSpec.Idempotent && screenshotSpec.OpenWorld,
+            "capture_screenshot is not read-only/idempotent and is open-world");
+
+        foreach (string destructiveTool in new[] { "modify_entity", "set_block_attributes", "set_layer_state", "configure_layout_page", "cancel_command" })
+        {
+            var dSpec = ToolAnnotationPolicy.ResolveForTool(destructiveTool);
+            AssertTrue(!dSpec.ReadOnly && dSpec.Destructive && !dSpec.Idempotent, $"{destructiveTool} is destructive");
+        }
+
         string[] contextTools = catalog.AllActions
             .Where(a => a.Domain == "context")
             .Select(a => a.AliasOf ?? a.Name)
             .ToArray();
         var ctxCompound = ToolAnnotationPolicy.ResolveForCompoundDomain(contextTools);
-        AssertTrue(ctxCompound.ReadOnly && !ctxCompound.Destructive && ctxCompound.Idempotent, "autocad_context compound router is read-only");
+        AssertTrue(!ctxCompound.ReadOnly && !ctxCompound.Idempotent && ctxCompound.OpenWorld,
+            "autocad_context compound router reflects non-read-only open-world capture_screenshot");
 
         string[] measurementTools = catalog.AllActions
             .Where(a => a.Domain == "measurement")
