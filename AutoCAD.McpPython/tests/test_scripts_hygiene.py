@@ -72,6 +72,10 @@ def test_core_scripts_import_shared_module_and_avoid_stale_flags() -> None:
     gen_notes = (SCRIPTS_DIR / "generate-release-notes.ps1").read_text(encoding="utf-8")
     assert "89 typed MCP tools" not in gen_notes
 
+    token_ps = (SCRIPTS_DIR / "set-gateway-token.ps1").read_text(encoding="utf-8")
+    assert "[NullString]::Value" in token_ps, "set-gateway-token.ps1 must use [NullString]::Value to delete HKCU env var"
+    assert 'SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", $null,' not in token_ps
+
     for doc_path in (TROUBLESHOOTING_MD, SECURITY_MD):
         doc_text = doc_path.read_text(encoding="utf-8")
         assert "-GenerateNew" not in doc_text, f"Obsolete flag -GenerateNew found in {doc_path}"
