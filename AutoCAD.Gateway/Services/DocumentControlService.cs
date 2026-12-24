@@ -187,6 +187,11 @@ public static class DocumentControlService
                 Acad.EnsureQuiescent(currentActive);
             }
 
+            if (Path.IsPathFullyQualified(resolvedTemplate))
+            {
+                DatabaseHelpers.EnsureNoReparsePoints(resolvedTemplate);
+            }
+
             Document newDoc = AcApp.DocumentManager.Add(resolvedTemplate);
             AcApp.DocumentManager.MdiActiveDocument = newDoc;
             DocumentSessionManager.ObserveActiveDocument(newDoc.Name);
@@ -273,6 +278,7 @@ public static class DocumentControlService
                 Acad.EnsureQuiescent(currentActive);
             }
 
+            DatabaseHelpers.EnsureNoReparsePoints(normalized);
             Document target = alreadyOpen ?? AcApp.DocumentManager.Open(normalized, readOnly);
             AcApp.DocumentManager.MdiActiveDocument = target;
             DocumentSessionManager.ObserveActiveDocument(target.Name);
@@ -785,23 +791,25 @@ public static class DocumentControlService
             Acad.EnsureQuiescent(doc);
             Acad.CheckRevision(session, expectedRevision);
 
-            if (preflight.IsInPlace)
-            {
-                if (DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
-                {
-                    throw new AcadGatewayException(
-                        "edit_guard",
-                        $"Drawing '{preflight.PrevDocName}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD or save a copy to a new 'file_path'.");
-                }
+            bool existedNow = File.Exists(preflight.TargetPath);
+            bool effectiveBakAndRename = SecurityPolicy.ResolveSaveBakAndRename(requestedBakAndRename, preflight.IsInPlace);
 
-                if (doc.IsReadOnly)
-                {
-                    throw new AcadGatewayException(
-                        "read_only",
-                        $"Drawing '{preflight.PrevDocName}' is open read-only. Provide a new 'file_path' to save a copy.");
-                }
+            GuardDecision phase3Guard = SecurityPolicy.EvaluateSaveDocumentGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                DocumentSessionManager.RestrictedExecutionEnabled,
+                session.IsManaged,
+                doc.IsReadOnly,
+                preflight.IsInPlace,
+                effectiveBakAndRename,
+                existedNow,
+                overwrite,
+                createDirectories);
+            if (!phase3Guard.Allowed)
+            {
+                throw new AcadGatewayException(phase3Guard.ErrorCode!, phase3Guard.ErrorMessage!);
             }
-            else
+
+            if (!preflight.IsInPlace)
             {
                 Document? conflict = DocumentSessionManager.FindOpenDocument(preflight.TargetPath);
                 if (conflict is not null && !ReferenceEquals(conflict, doc))
@@ -811,25 +819,16 @@ public static class DocumentControlService
                         $"Target path '{preflight.TargetPath}' is already open in another AutoCAD document window.");
                 }
 
-                if (probe.Existed && overwrite && DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
+                if (existedNow && !overwrite)
                 {
                     throw new AcadGatewayException(
-                        "edit_guard",
-                        $"Overwriting '{preflight.TargetPath}' from an unmanaged drawing requires running AI_ALLOW_EDIT in AutoCAD.");
+                        "already_exists",
+                        $"File '{preflight.TargetPath}' already exists. Pass overwrite=true to replace it.");
                 }
-            }
-
-            if (probe.Existed && !overwrite)
-            {
-                throw new AcadGatewayException(
-                    "already_exists",
-                    $"File '{preflight.TargetPath}' already exists. Pass overwrite=true to replace it.");
             }
 
             DatabaseHelpers.EnsureNoReparsePoints(preflight.TargetPath);
             DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(preflight.TargetPath, ".bak"));
-
-            bool effectiveBakAndRename = SecurityPolicy.ResolveSaveBakAndRename(requestedBakAndRename, preflight.IsInPlace);
 
             using DocumentLock docLock = doc.LockDocument();
             try

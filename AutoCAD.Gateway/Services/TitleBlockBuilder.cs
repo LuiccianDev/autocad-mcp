@@ -92,6 +92,11 @@ public static class TitleBlockBuilder
 
         return Acad.Write(ctx =>
         {
+            if (!string.IsNullOrWhiteSpace(normLogoPath))
+            {
+                DatabaseHelpers.EnsureNoReparsePoints(normLogoPath);
+            }
+
             ObjectId layerId = DatabaseHelpers.EnsureLayer(ctx.Db, ctx.Tr, layerName);
             if (string.Equals(layerName, "FORMAT_TITLEBLOCK", StringComparison.OrdinalIgnoreCase))
             {

@@ -903,6 +903,9 @@ public static class SecurityPolicy
             }
         }
 
+        // Collect path components lexically from leaf to root, then probe top-down so a
+        // descendant beneath an ancestor symlink/junction is never dereferenced.
+        var components = new List<string>();
         string current = trimmed;
         if (string.IsNullOrEmpty(root) || !string.Equals(current, root, StringComparison.OrdinalIgnoreCase))
         {
@@ -911,18 +914,7 @@ public static class SecurityPolicy
 
         while (!string.IsNullOrEmpty(current))
         {
-            if (IsReparsePointOrSymlink(current, out bool accessDenied))
-            {
-                error = $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.";
-                return false;
-            }
-
-            if (accessDenied)
-            {
-                error = $"Access denied inspecting path component '{current}' along '{fullPath}'.";
-                return false;
-            }
-
+            components.Add(current);
             string? parent = Path.GetDirectoryName(current);
             if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
             {
@@ -930,6 +922,22 @@ public static class SecurityPolicy
             }
 
             current = parent;
+        }
+
+        for (int i = components.Count - 1; i >= 0; i--)
+        {
+            string component = components[i];
+            if (IsReparsePointOrSymlink(component, out bool accessDenied))
+            {
+                error = $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.";
+                return false;
+            }
+
+            if (accessDenied)
+            {
+                error = $"Access denied inspecting path component '{component}' along '{fullPath}'.";
+                return false;
+            }
         }
 
         return true;

@@ -582,7 +582,7 @@ class AutoCADGatewayClient:
 
         explicit_url, _ = self._explicit_url_and_port()
         explicit_token = self._explicit_token()
-        self.base_url = explicit_url if explicit_url is not None else f"http://127.0.0.1:{DEFAULT_PORT}/"
+        self.base_url = explicit_url if explicit_url is not None else ""
         self.token = explicit_token if explicit_token is not None else ""
 
     def invalidate_discovery_cache(self) -> None:
@@ -808,7 +808,14 @@ class AutoCADGatewayClient:
                 dead_pid_cache=self._dead_pid_cache,
             )
             if url is None:
-                url = f"http://127.0.0.1:{live['port']}/" if live else f"http://127.0.0.1:{DEFAULT_PORT}/"
+                if live is None:
+                    self._cached_conn = None
+                    self._cached_conn_at = 0.0
+                    self._cached_env_key = None
+                    self.base_url = ""
+                    self.token = ""
+                    return "", ""
+                url = f"http://127.0.0.1:{live['port']}/"
             if token is None:
                 token = str(live["token"]) if live else ""
 
@@ -852,7 +859,14 @@ class AutoCADGatewayClient:
                     dead_pid_cache=self._dead_pid_cache,
                 )
                 if url is None:
-                    url = f"http://127.0.0.1:{live['port']}/" if live else f"http://127.0.0.1:{DEFAULT_PORT}/"
+                    if live is None:
+                        self._cached_conn = None
+                        self._cached_conn_at = 0.0
+                        self._cached_env_key = None
+                        self.base_url = ""
+                        self.token = ""
+                        return "", ""
+                    url = f"http://127.0.0.1:{live['port']}/"
                 if token is None:
                     token = str(live["token"]) if live else ""
 
@@ -898,6 +912,8 @@ class AutoCADGatewayClient:
             force_refresh = attempt > 0
             try:
                 base_url, token = await self._resolve_connection_async(force_refresh=force_refresh)
+                if not base_url:
+                    return False, None, "no_live_instance", "no_live_instance"
                 headers = self._headers(token, include_content_type=is_post)
             except ValueError as ex:
                 self.invalidate_discovery_cache()
@@ -944,9 +960,7 @@ class AutoCADGatewayClient:
                 return False, None, "connect_error", base_url
             except httpx.RemoteProtocolError as ex:
                 self.invalidate_discovery_cache()
-                can_retry = attempt + 1 < max_attempts and (
-                    not is_post or self._is_stale_keepalive_disconnect(ex)
-                )
+                can_retry = attempt + 1 < max_attempts and not is_post
                 if can_retry:
                     continue
                 return False, None, str(ex) or type(ex).__name__, base_url
@@ -1011,6 +1025,12 @@ class AutoCADGatewayClient:
         if not ok:
             if base_url == "config_error":
                 return text
+            if text == "no_live_instance":
+                return self._error_envelope(
+                    "gateway_unreachable",
+                    "No live AutoCAD Gateway instance discovered. Start AutoCAD and run AI_START_SERVER, or set AUTOCAD_GATEWAY_URL / AUTOCAD_GATEWAY_PORT explicitly.",
+                    hint="Start AutoCAD and run AI_START_SERVER, then retry ping_gateway.",
+                )
             if text == "connect_error":
                 return self._error_envelope(
                     "gateway_unreachable",
@@ -1037,6 +1057,12 @@ class AutoCADGatewayClient:
         if not ok:
             if base_url == "config_error":
                 return text
+            if text == "no_live_instance":
+                return self._error_envelope(
+                    "gateway_unreachable",
+                    "No live AutoCAD Gateway instance discovered. Start AutoCAD and run AI_START_SERVER, or set AUTOCAD_GATEWAY_URL / AUTOCAD_GATEWAY_PORT explicitly.",
+                    hint="Start AutoCAD and run AI_START_SERVER, then retry.",
+                )
             if text == "connect_error":
                 return self._error_envelope(
                     "gateway_unreachable",
@@ -1098,6 +1124,12 @@ class AutoCADGatewayClient:
         if not ok:
             if base_url == "config_error":
                 return text
+            if text == "no_live_instance":
+                return self._error_envelope(
+                    "gateway_unreachable",
+                    "No live AutoCAD Gateway instance discovered. Start AutoCAD and run AI_START_SERVER, or set AUTOCAD_GATEWAY_URL / AUTOCAD_GATEWAY_PORT explicitly.",
+                    hint="Start AutoCAD and run AI_START_SERVER, then retry.",
+                )
             if text == "connect_error":
                 return self._error_envelope(
                     "gateway_unreachable",

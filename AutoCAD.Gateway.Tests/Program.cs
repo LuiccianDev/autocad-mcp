@@ -1354,6 +1354,31 @@ internal static class Program
             AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "config_error status");
             AssertTrue(!doc.RootElement.GetProperty("ok").GetBoolean(), "config_error ok is false");
             AssertEqual("config_error", doc.RootElement.GetProperty("error").GetProperty("code").GetString(), "config_error code");
+
+            // 5. Empty instance directory with no explicit URL/port fails closed (no 5055 fallback)
+            string emptyDir = Path.Combine(tempDir, "empty_instances");
+            Directory.CreateDirectory(emptyDir);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", "static-secret-token");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_INSTANCE_DIR", emptyDir);
+            AssertTrue(!AutoCADGatewayClient.TryResolveEndpoint(out Uri? noUri, out string noTok, emptyDir),
+                "TryResolveEndpoint returns false with no live descriptor and no explicit endpoint");
+            AssertTrue(noUri is null && string.IsNullOrEmpty(noTok),
+                "No fallback URI or token returned when discovery fails");
+            int unreachCalls = 0;
+            using var unreachHttp = new HttpClient(new CountingStubHandler(() => unreachCalls++));
+            var unreachClient = new AutoCADGatewayClient(unreachHttp);
+            unreachClient.InvalidateDiscoveryCache();
+            string unreachRaw = await unreachClient.PingGatewayAsync();
+            AssertEqual(0, unreachCalls, "No HTTP request sent to default port 5055 without live descriptor");
+            using (JsonDocument unreachDoc = JsonDocument.Parse(unreachRaw))
+            {
+                AssertEqual("gateway_unreachable",
+                    unreachDoc.RootElement.GetProperty("error").GetProperty("code").GetString(),
+                    "Returns gateway_unreachable when no live instance is discovered");
+            }
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_INSTANCE_DIR", null);
         }
         finally
         {

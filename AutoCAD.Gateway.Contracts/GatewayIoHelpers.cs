@@ -117,6 +117,8 @@ public static class GatewayIoHelpers
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
 
+        validateReparsePoints?.Invoke(targetPath);
+
         bool existed = File.Exists(targetPath);
         if (!isInPlace && existed && !overwrite)
         {

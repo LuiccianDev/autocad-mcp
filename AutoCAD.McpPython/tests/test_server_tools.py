@@ -165,7 +165,7 @@ def test_gateway_client_default_configuration(tmp_path, monkeypatch):
     monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
 
     client = AutoCADGatewayClient(instance_dir=tmp_path)
-    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.base_url == ""
     assert client.token == ""
     get_headers = client._headers(include_content_type=False)
     assert "X-Gateway-Token" not in get_headers
@@ -200,7 +200,7 @@ async def test_gateway_client_instance_discovery_and_port_match(tmp_path, monkey
     assert found["pid"] == 200
 
     client = AutoCADGatewayClient(instance_dir=tmp_path)
-    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.base_url == ""
     assert client.token == ""
     assert client._cached_conn is None
 
@@ -237,7 +237,7 @@ def test_gateway_client_lazy_init_avoids_import_time_discovery(tmp_path, monkeyp
     client = AutoCADGatewayClient(instance_dir=tmp_path)
     assert calls == 0
     assert client._cached_conn is None
-    assert client.base_url == "http://127.0.0.1:5055/"
+    assert client.base_url == ""
     assert client.token == ""
     assert client.DISCOVERY_CACHE_TTL_SEC == 30.0
 
@@ -1452,8 +1452,15 @@ async def test_post_retries_once_on_stale_keepalive_disconnect_only(tmp_path, mo
     monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", make_patched_client(stale_handler))
     client = AutoCADGatewayClient(port=5055, token="t-retry", instance_dir=tmp_path)
     try:
+        # POST must never retry on RemoteProtocolError to avoid replaying non-idempotent mutations.
         res = json.loads(await client.post_json("entities/create", {"type": "line"}))
-        assert res["ok"] is True
+        assert res["ok"] is False
+        assert stale_calls == 1
+
+        # GET retries once on stale keep-alive disconnect and succeeds.
+        stale_calls = 0
+        get_res = json.loads(await client.get_context("_ping"))
+        assert get_res["ok"] is True
         assert stale_calls == 2
     finally:
         await client.aclose()
@@ -1602,4 +1609,39 @@ def test_expanded_blocked_system_variables():
     ):
         assert is_blocked_sysvar(name), f"Expected {name} to be blocked"
         assert is_blocked_sysvar(f"_.{name.lower()}"), f"Expected prefixed {name} to be blocked"
+
+
+@pytest.mark.asyncio
+async def test_no_fallback_to_default_port_5055_when_no_live_instance(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOCAD_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("AUTOCAD_GATEWAY_PORT", raising=False)
+    monkeypatch.setenv("AUTOCAD_GATEWAY_TOKEN", "static-secret-token")
+
+    called = False
+
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        raise AssertionError("Must not connect to default port 5055 without a discovered instance")
+
+    orig_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(fail_transport)
+    monkeypatch.setattr(
+        "autocad_mcp.client.httpx.AsyncClient",
+        lambda *args, **kwargs: orig_async_client(*args, transport=transport, **kwargs),
+    )
+
+    client = AutoCADGatewayClient(instance_dir=tmp_path)
+    try:
+        res = json.loads(await client.ping())
+        assert res["ok"] is False
+        assert res["error"]["code"] == "gateway_unreachable"
+        assert called is False
+        post_res = json.loads(await client.post_json("execute", {"command": "_.REGEN\n"}))
+        assert post_res["ok"] is False
+        assert post_res["error"]["code"] == "gateway_unreachable"
+        assert called is False
+    finally:
+        await client.aclose()
+
 

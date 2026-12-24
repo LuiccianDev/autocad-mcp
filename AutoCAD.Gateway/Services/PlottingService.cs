@@ -154,8 +154,14 @@ public static class PlottingService
                     requestedStyle,
                     restoreLayoutIfChanged: false);
 
-            // Defensive reparse check immediately before PlotEngine writes output.
+            // Defensive reparse and overwrite checks immediately before PlotEngine writes output.
             DatabaseHelpers.EnsureNoReparsePoints(normPdf);
+            if (!overwrite && File.Exists(normPdf))
+            {
+                throw new AcadGatewayException(
+                    "already_exists",
+                    $"PDF file '{normPdf}' already exists. Pass overwrite=true to replace it.");
+            }
 
             using (psOverride)
             using (pi)

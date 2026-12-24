@@ -126,15 +126,8 @@ public static class LispBridge
             throw new AcadGatewayException("not_found", $"AutoLISP file not found: '{normPath}'.");
         }
 
-        long fileLength = new FileInfo(normPath).Length;
-        if (fileLength > GatewayProtocol.MaxBodyBytes)
-        {
-            throw new AcadGatewayException(
-                "bad_argument",
-                $"AutoLISP file '{normPath}' ({fileLength} bytes) exceeds maximum size ({GatewayProtocol.MaxBodyBytes} bytes).");
-        }
-
-        string source = await File.ReadAllTextAsync(normPath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        string source = await ReadBoundedUtf8FileAsync(normPath, GatewayProtocol.MaxBodyBytes, cancellationToken)
+            .ConfigureAwait(false);
         if (source.Length > 0 && source[0] == '\uFEFF')
         {
             source = source[1..];
@@ -148,6 +141,44 @@ public static class LispBridge
 
         LispEvalResult res = await EvalAsync(source, timeoutMs, cancellationToken).ConfigureAwait(false);
         return res with { FilePath = normPath };
+    }
+
+    private static async Task<string> ReadBoundedUtf8FileAsync(
+        string normPath,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        using var fs = new FileStream(
+            normPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            bufferSize: 16 * 1024,
+            options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+
+        while (true)
+        {
+            int read = await fs.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"AutoLISP file '{normPath}' exceeds maximum size ({maxBytes} bytes).");
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
     }
 
     /// <summary>

@@ -83,6 +83,8 @@ public static class RasterImageService
 
         return Acad.Write(ctx =>
         {
+            DatabaseHelpers.EnsureNoReparsePoints(normPath);
+
             BlockTableRecord targetSpace = canonicalSpace == "paper" && !string.IsNullOrWhiteSpace(layoutName)
                 ? (BlockTableRecord)ctx.Tr.GetObject(
                     DatabaseHelpers.ResolvePaperSpaceId(ctx.Db, ctx.Tr, layoutName),
