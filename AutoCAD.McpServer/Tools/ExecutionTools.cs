@@ -52,6 +52,11 @@ public sealed class ExecutionTools
             return CadFormat.Error("The 'commandsJson' parameter cannot be empty.");
         }
 
+        if (Encoding.UTF8.GetByteCount(commandsJson) > GatewayProtocol.MaxBodyBytes)
+        {
+            return CadFormat.Error($"'commandsJson' exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).");
+        }
+
         var cmdSb = new StringBuilder();
         string trimmed = commandsJson.Trim();
         try

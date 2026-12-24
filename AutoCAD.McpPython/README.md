@@ -40,6 +40,7 @@ Exposes **90 tools across 10 domains** (76 canonical actions and 14 legacy alias
 
 - **`AUTOCAD_MCP_OUTPUT_FORMAT`:** `compact` (default) emits concise tabular/key-value summaries in `content[0].text` paired with full typed JSON in `structuredContent`. Set `json` for legacy raw JSON text. Invalid values fail fast to `stderr` (`exit code 1`).
 - **Native Protocol Semantics:** Tool failures set `CallToolResult.isError = true`; `capture_screenshot(inline=true)` emits native `image/png` `ImageContent` without duplicating base64 in text or `structuredContent`; all tools advertise MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- **Safe Defaults & Explicit Opt-Ins:** Edit Guard and Restricted Mode are enabled by default in the Gateway (`AI_ALLOW_EDIT` unlocks the active drawing in AutoCAD; `AI_RESTRICTED_MODE` toggles `/execute` and `/lisp/*`). File-writing tools (`save_drawing`, `close_document`, `export_pdf`) require explicit `overwrite=true` to replace existing files and `create_directories=true` to create missing parent folders.
 
 <details>
 <summary>Local Development and Testing (`uv`)</summary>
@@ -75,7 +76,7 @@ Client configuration pointing to a local checkout:
 Run the test suite:
 
 ```powershell
-uv run --directory AutoCAD.McpPython --all-extras pytest
+uv run --directory AutoCAD.McpPython --frozen --all-extras pytest
 ```
 
 </details>

@@ -1,15 +1,95 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Core.Application;
 
 namespace AutoCAD.Gateway.Services;
+
+/// <summary>
+/// Transaction-scoped cache of commonly opened AutoCAD symbol tables, spaces, and write-opened block owners.
+/// Must never outlive the <see cref="Transaction"/> it was created for.
+/// </summary>
+internal sealed class TransactionTableCache
+{
+    private readonly Database _db;
+    private readonly Transaction _tr;
+    private BlockTable? _blockTable;
+    private BlockTableRecord? _modelSpace;
+    private OpenMode _modelSpaceMode;
+    private BlockTableRecord? _paperSpace;
+    private OpenMode _paperSpaceMode;
+    private LayerTable? _layerTable;
+    private LinetypeTable? _linetypeTable;
+    private Dictionary<ObjectId, BlockTableRecord>? _writeOwners;
+
+    internal TransactionTableCache(Database db, Transaction tr)
+    {
+        _db = db;
+        _tr = tr;
+    }
+
+    internal BlockTable GetBlockTable() =>
+        _blockTable ??= (BlockTable)_tr.GetObject(_db.BlockTableId, OpenMode.ForRead);
+
+    internal LayerTable GetLayerTable() =>
+        _layerTable ??= (LayerTable)_tr.GetObject(_db.LayerTableId, OpenMode.ForRead);
+
+    internal LinetypeTable GetLinetypeTable() =>
+        _linetypeTable ??= (LinetypeTable)_tr.GetObject(_db.LinetypeTableId, OpenMode.ForRead);
+
+    internal BlockTableRecord GetModelSpace(OpenMode mode)
+    {
+        if (_modelSpace is null)
+        {
+            BlockTable bt = GetBlockTable();
+            _modelSpace = (BlockTableRecord)_tr.GetObject(bt[BlockTableRecord.ModelSpace], mode);
+            _modelSpaceMode = mode;
+            return _modelSpace;
+        }
+
+        if (mode == OpenMode.ForWrite && _modelSpaceMode != OpenMode.ForWrite)
+        {
+            _modelSpace.UpgradeOpen();
+            _modelSpaceMode = OpenMode.ForWrite;
+        }
+
+        return _modelSpace;
+    }
+
+    internal BlockTableRecord GetPaperSpace(OpenMode mode)
+    {
+        if (_paperSpace is null)
+        {
+            BlockTable bt = GetBlockTable();
+            ObjectId paperId = DatabaseHelpers.ResolvePaperSpaceId(_db, _tr, null, bt);
+            _paperSpace = (BlockTableRecord)_tr.GetObject(paperId, mode);
+            _paperSpaceMode = mode;
+            return _paperSpace;
+        }
+
+        if (mode == OpenMode.ForWrite && _paperSpaceMode != OpenMode.ForWrite)
+        {
+            _paperSpace.UpgradeOpen();
+            _paperSpaceMode = OpenMode.ForWrite;
+        }
+
+        return _paperSpace;
+    }
+
+    internal Dictionary<ObjectId, BlockTableRecord> GetWriteOwnerCache() =>
+        _writeOwners ??= new Dictionary<ObjectId, BlockTableRecord>();
+}
+
+internal readonly record struct EntityPropertyPatch(string? Layer, int? ColorIndex, string? Linetype);
 
 /// <summary>
 /// Shared ObjectARX database, entity, symbol-table, and strict JSON argument helpers for Gateway services.
@@ -200,7 +280,7 @@ internal static class DatabaseHelpers
         return new Point3d(x, y, z);
     }
 
-    internal static ObjectId EnsureLayer(Database db, Transaction tr, string layerName)
+    internal static ObjectId EnsureLayer(Database db, Transaction tr, string layerName, TransactionTableCache? cache = null)
     {
         string trimmed = layerName.Trim();
         if (!SecurityPolicy.IsValidSymbolName(trimmed))
@@ -208,7 +288,9 @@ internal static class DatabaseHelpers
             throw new AcadGatewayException("bad_argument", $"Invalid AutoCAD layer name '{layerName}'.");
         }
 
-        var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+        LayerTable lt = cache is not null
+            ? cache.GetLayerTable()
+            : (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
         if (lt.Has(trimmed))
         {
             return lt[trimmed];
@@ -216,14 +298,43 @@ internal static class DatabaseHelpers
 
         lt.UpgradeOpen();
         var record = new LayerTableRecord { Name = trimmed };
-        ObjectId id = lt.Add(record);
-        tr.AddNewlyCreatedDBObject(record, true);
-        return id;
+        bool added = false;
+        try
+        {
+            ObjectId id = lt.Add(record);
+            tr.AddNewlyCreatedDBObject(record, true);
+            added = true;
+            return id;
+        }
+        finally
+        {
+            if (!added)
+            {
+                record.Dispose();
+            }
+
+            lt.DowngradeOpen();
+        }
     }
 
-    internal static BlockTableRecord OpenSpace(Database db, Transaction tr, string? space, OpenMode mode)
+    internal static BlockTableRecord OpenSpace(
+        Database db,
+        Transaction tr,
+        string? space,
+        OpenMode mode,
+        TransactionTableCache? cache = null)
     {
         string normalized = (space ?? "model").Trim().ToLowerInvariant();
+        if (cache is not null)
+        {
+            return normalized switch
+            {
+                "model" or "modelspace" => cache.GetModelSpace(mode),
+                "paper" or "paperspace" => cache.GetPaperSpace(mode),
+                _ => throw new AcadGatewayException("bad_argument", "'space' must be 'model' or 'paper'."),
+            };
+        }
+
         var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
         return normalized switch
         {
@@ -381,11 +492,25 @@ internal static class DatabaseHelpers
             expectedRevision: expectedRevision);
     }
 
-    internal static void ValidateAndApplyEntityProperties(Entity ent, Database db, Transaction tr, JsonElement spec)
+    internal static EntityPropertyPatch ValidateEntityProperties(
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        TransactionTableCache? cache = null)
     {
         string? layer = GetStringOpt(spec, "layer");
         int? colorIndex = GetIntOpt(spec, "color_index") ?? GetIntOpt(spec, "colorIndex");
         string? linetype = GetStringOpt(spec, "linetype");
+
+        string? validatedLayer = null;
+        if (!string.IsNullOrWhiteSpace(layer))
+        {
+            validatedLayer = layer.Trim();
+            if (!SecurityPolicy.IsValidSymbolName(validatedLayer))
+            {
+                throw new AcadGatewayException("bad_argument", $"Invalid AutoCAD layer name '{layer}'.");
+            }
+        }
 
         if (colorIndex is < 0 or > 256)
         {
@@ -401,28 +526,51 @@ internal static class DatabaseHelpers
                 throw new AcadGatewayException("bad_argument", $"Invalid linetype name '{linetype}'.");
             }
 
-            var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            LinetypeTable ltt = cache is not null
+                ? cache.GetLinetypeTable()
+                : (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
             if (!ltt.Has(validatedLinetype))
             {
                 throw new AcadGatewayException("not_found", $"Linetype '{validatedLinetype}' is not loaded in this drawing.");
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(layer))
+        return new EntityPropertyPatch(validatedLayer, colorIndex, validatedLinetype);
+    }
+
+    internal static void ApplyEntityProperties(
+        Entity ent,
+        Database db,
+        Transaction tr,
+        EntityPropertyPatch patch,
+        TransactionTableCache? cache = null)
+    {
+        if (patch.Layer is not null)
         {
-            EnsureLayer(db, tr, layer);
-            ent.Layer = layer.Trim();
+            EnsureLayer(db, tr, patch.Layer, cache);
+            ent.Layer = patch.Layer;
         }
 
-        if (colorIndex.HasValue)
+        if (patch.ColorIndex.HasValue)
         {
-            ent.ColorIndex = colorIndex.Value;
+            ent.ColorIndex = patch.ColorIndex.Value;
         }
 
-        if (validatedLinetype is not null)
+        if (patch.Linetype is not null)
         {
-            ent.Linetype = validatedLinetype;
+            ent.Linetype = patch.Linetype;
         }
+    }
+
+    internal static void ValidateAndApplyEntityProperties(
+        Entity ent,
+        Database db,
+        Transaction tr,
+        JsonElement spec,
+        TransactionTableCache? cache = null)
+    {
+        EntityPropertyPatch patch = ValidateEntityProperties(db, tr, spec, cache);
+        ApplyEntityProperties(ent, db, tr, patch, cache);
     }
 
     internal static List<ObjectId> ResolveHandles(Database db, JsonElement spec, string propertyName = "handles")
@@ -467,6 +615,23 @@ internal static class DatabaseHelpers
         return ids;
     }
 
+    private static readonly ConcurrentDictionary<RXClass, string> ClrTypeNameByRxClass = new();
+    private static RXClass? _entityRxClass;
+    private static RXClass? _dbTextRxClass;
+    private static RXClass? _mTextRxClass;
+    private static RXClass? _blockReferenceRxClass;
+
+    internal static RXClass EntityRxClass => _entityRxClass ??= RXObject.GetClass(typeof(Entity));
+    internal static RXClass DBTextRxClass => _dbTextRxClass ??= RXObject.GetClass(typeof(DBText));
+    internal static RXClass MTextRxClass => _mTextRxClass ??= RXObject.GetClass(typeof(MText));
+    internal static RXClass BlockReferenceRxClass => _blockReferenceRxClass ??= RXObject.GetClass(typeof(BlockReference));
+
+    internal static bool TryGetCachedClrTypeName(RXClass rxClass, [NotNullWhen(true)] out string? clrTypeName) =>
+        ClrTypeNameByRxClass.TryGetValue(rxClass, out clrTypeName);
+
+    internal static void CacheClrTypeName(RXClass rxClass, string clrTypeName) =>
+        ClrTypeNameByRxClass.TryAdd(rxClass, clrTypeName);
+
     internal static double[]? TryGetExtentsArray(Entity ent)
     {
         try
@@ -489,36 +654,16 @@ internal static class DatabaseHelpers
     internal static double ToRadians(double degrees) => degrees * (Math.PI / 180.0);
 
     /// <summary>
-    /// Walks any existing ancestor directories and leaf file for <paramref name="fullPath"/> and rejects
-    /// symbolic links or NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>).
+    /// Walks every ancestor directory and leaf component for <paramref name="fullPath"/> and rejects
+    /// symbolic links, NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>), or mapped network drives.
     /// </summary>
     internal static void EnsureNoReparsePoints(string fullPath)
     {
-        if (string.IsNullOrWhiteSpace(fullPath))
+        if (!SecurityPolicy.TryEnsureNoReparsePoints(fullPath, out string? error))
         {
-            return;
-        }
-
-        string current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        while (!string.IsNullOrEmpty(current))
-        {
-            if (File.Exists(current) || Directory.Exists(current))
-            {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                {
-                    throw new AcadGatewayException(
-                        "invalid_path",
-                        $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.");
-                }
-            }
-
-            string? parent = Path.GetDirectoryName(current);
-            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
-            {
-                break;
-            }
-
-            current = parent;
+            throw new AcadGatewayException(
+                "invalid_path",
+                error ?? $"Symbolic links and NTFS junctions are not permitted along path '{fullPath}'.");
         }
     }
 }

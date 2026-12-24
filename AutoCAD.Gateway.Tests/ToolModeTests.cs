@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
@@ -49,7 +50,9 @@ internal static class ToolModeTests
         run("CompoundDispatcher.BuildHelp returns overview, targeted schemas, alias resolution, and cross-domain hints", TestCompoundHelp);
         await runAsync("CompoundDispatcher.DispatchAsync validates inputs and dispatches sync, async, alias, and native JSON payloads", TestCompoundDispatchAsync);
         run("McpToolRegistrationExtensions registers 90, 28, and 10 tools by mode with valid compound schemas", TestMcpRegistrationModes);
+        await runAsync("CatalogDirectMcpServerTool exposes canonical schemas and binds direct calls with legacy aliases", TestCatalogDirectAdapterAsync);
         await runAsync("Thermos regressions: structured anyOf schemas, cross-domain aliases, async errors, DI scoping, and batch validation", TestThermosRegressionsAsync);
+        await runAsync("Security policy, destructive annotations, overwrite opt-ins, and C#/Python parity stay in sync", TestSecurityPolicyAndAnnotationParityAsync);
         await runAsync("Out-of-process STDIO MCP server respects AUTOCAD_MCP_TOOL_MODE and AUTOCAD_MCP_OUTPUT_FORMAT", TestStdioEndToEndAsync);
     }
 
@@ -358,6 +361,194 @@ internal static class ToolModeTests
         }
     }
 
+    private static async Task TestCatalogDirectAdapterAsync()
+    {
+        static Dictionary<string, JsonElement> ParseArgs(string jsonObject)
+        {
+            using var d = JsonDocument.Parse(jsonObject);
+            var dict = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (JsonProperty prop in d.RootElement.EnumerateObject())
+            {
+                dict[prop.Name] = prop.Value.Clone();
+            }
+
+            return dict;
+        }
+
+        static HashSet<string> GetAnyOfTypes(JsonElement propSchema) =>
+            propSchema.GetProperty("anyOf")
+                .EnumerateArray()
+                .Select(e => e.GetProperty("type").GetString()!)
+                .ToHashSet(StringComparer.Ordinal);
+
+        var mockGateway = new RecordingGatewayClient();
+        var services = new ServiceCollection();
+        services.AddSingleton<IAutoCADGatewayClient>(mockGateway);
+        services.AddMcpServer().WithConfiguredAutoCADTools(ToolMode.Granular, OutputFormat.Compact);
+        using var provider = services.BuildServiceProvider();
+        var granularTools = provider.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!
+            .ToDictionary(t => t.ProtocolTool.Name, StringComparer.Ordinal);
+
+        AssertEqual(90, granularTools.Count, "granular adapter registers all 90 tools");
+
+        foreach (var (toolName, tool) in granularTools)
+        {
+            JsonElement props = tool.ProtocolTool.InputSchema.GetProperty("properties");
+            foreach (JsonProperty prop in props.EnumerateObject())
+            {
+                AssertTrue(
+                    !prop.Name.Any(char.IsUpper),
+                    $"direct tool '{toolName}' property '{prop.Name}' must be canonical snake_case");
+            }
+        }
+
+        JsonElement drawBatchProps = granularTools["draw_batch_geometry"].ProtocolTool.InputSchema.GetProperty("properties");
+        AssertTrue(drawBatchProps.TryGetProperty("elements", out JsonElement elementsProp), "draw_batch_geometry exposes 'elements'");
+        AssertTrue(drawBatchProps.TryGetProperty("default_layer", out _), "draw_batch_geometry exposes 'default_layer'");
+        AssertTrue(!drawBatchProps.TryGetProperty("elementsJson", out _), "draw_batch_geometry hides legacy 'elementsJson'");
+        AssertTrue(GetAnyOfTypes(elementsProp).SetEquals(["array", "string"]), "draw_batch_geometry.elements advertises array | string");
+
+        JsonElement nativeBatchProps = granularTools["execute_native_batch"].ProtocolTool.InputSchema.GetProperty("properties");
+        AssertTrue(nativeBatchProps.TryGetProperty("operations", out JsonElement opsProp), "execute_native_batch exposes 'operations'");
+        AssertTrue(nativeBatchProps.TryGetProperty("default_layer", out _), "execute_native_batch exposes 'default_layer'");
+        AssertTrue(nativeBatchProps.TryGetProperty("rollback_on_error", out _), "execute_native_batch exposes 'rollback_on_error'");
+        AssertTrue(nativeBatchProps.TryGetProperty("expected_revision", out _), "execute_native_batch exposes 'expected_revision'");
+        AssertTrue(GetAnyOfTypes(opsProp).SetEquals(["array", "string"]), "execute_native_batch.operations advertises array | string");
+
+        JsonElement batchCmdsProps = granularTools["execute_batch_commands"].ProtocolTool.InputSchema.GetProperty("properties");
+        AssertTrue(batchCmdsProps.TryGetProperty("commands", out JsonElement cmdsProp), "execute_batch_commands exposes 'commands'");
+        AssertTrue(GetAnyOfTypes(cmdsProp).SetEquals(["array", "string"]), "execute_batch_commands.commands advertises array | string");
+
+        JsonElement createLayerLw = granularTools["create_layer"].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(GetAnyOfTypes(createLayerLw).SetEquals(["string", "number", "null"]), "create_layer.lineweight advertises string | number | null");
+
+        JsonElement setLayerLw = granularTools["set_layer_state"].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(GetAnyOfTypes(setLayerLw).SetEquals(["string", "number", "null"]), "set_layer_state.lineweight advertises string | number | null");
+
+        JsonElement setSysVarVal = granularTools["set_system_variable"].ProtocolTool.InputSchema.GetProperty("properties").GetProperty("value");
+        AssertTrue(GetAnyOfTypes(setSysVarVal).SetEquals(["string", "number", "boolean"]), "set_system_variable.value advertises scalar anyOf");
+
+        await using ModelContextProtocol.Server.McpServer dummyServer = ModelContextProtocol.Server.McpServer.Create(
+            new StreamServerTransport(Stream.Null, Stream.Null),
+            new McpServerOptions());
+
+        RequestContext<CallToolRequestParams> MakeRequest(
+            IServiceProvider sp,
+            string toolName,
+            string? argsJson = null)
+        {
+            var reqParams = new CallToolRequestParams
+            {
+                Name = toolName,
+                Arguments = argsJson is null ? null : ParseArgs(argsJson),
+            };
+            var rpcReq = new JsonRpcRequest
+            {
+                Method = "tools/call",
+                Id = new RequestId(1),
+            };
+            return new RequestContext<CallToolRequestParams>(dummyServer, rpcReq, reqParams)
+            {
+                Services = sp,
+            };
+        }
+
+        // Canonical snake_case + native JSON arrays on the 3 batch tools
+        mockGateway.Calls.Clear();
+        CallToolResult drawArrRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elements\":[{\"type\":\"line\",\"x1\":0,\"y1\":0,\"x2\":10,\"y2\":0}],\"default_layer\":\"WALLS\"}"));
+        AssertEqual(false, drawArrRes.IsError, "direct draw_batch_geometry with native array succeeds");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "direct draw_batch_geometry posts to batch");
+
+        mockGateway.Calls.Clear();
+        CallToolResult drawStrRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elements\":\"[{\\\"type\\\":\\\"line\\\",\\\"x1\\\":0,\\\"y1\\\":0,\\\"x2\\\":5,\\\"y2\\\":0}]\",\"default_layer\":\"WALLS\"}"));
+        AssertEqual(false, drawStrRes.IsError, "direct draw_batch_geometry with JSON string succeeds");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "direct draw_batch_geometry string posts to batch");
+
+        mockGateway.Calls.Clear();
+        CallToolResult nativeArrRes = await granularTools["execute_native_batch"].InvokeAsync(
+            MakeRequest(provider, "execute_native_batch", "{\"operations\":[{\"op\":\"create\",\"type\":\"circle\",\"center\":[0,0,0],\"radius\":2.5}],\"default_layer\":\"0\",\"rollback_on_error\":true}"));
+        AssertEqual(false, nativeArrRes.IsError, "direct execute_native_batch with native array succeeds");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "direct execute_native_batch posts to batch");
+
+        mockGateway.Calls.Clear();
+        CallToolResult nativeStrRes = await granularTools["execute_native_batch"].InvokeAsync(
+            MakeRequest(provider, "execute_native_batch", "{\"operations\":\"[{\\\"op\\\":\\\"create\\\",\\\"type\\\":\\\"circle\\\",\\\"center\\\":[0,0,0],\\\"radius\\\":2.5}]\"}"));
+        AssertEqual(false, nativeStrRes.IsError, "direct execute_native_batch with JSON string succeeds");
+
+        mockGateway.Calls.Clear();
+        CallToolResult cmdsArrRes = await granularTools["execute_batch_commands"].InvokeAsync(
+            MakeRequest(provider, "execute_batch_commands", "{\"commands\":[\"_.REGEN\",\"_.ZOOM\\nE\"]}"));
+        AssertEqual(false, cmdsArrRes.IsError, "direct execute_batch_commands with native array succeeds");
+        AssertEqual("POST:execute", mockGateway.Calls[^1].Route, "direct execute_batch_commands posts to execute");
+
+        mockGateway.Calls.Clear();
+        CallToolResult cmdsStrRes = await granularTools["execute_batch_commands"].InvokeAsync(
+            MakeRequest(provider, "execute_batch_commands", "{\"commands\":\"[\\\"_.REGEN\\\"]\"}"));
+        AssertEqual(false, cmdsStrRes.IsError, "direct execute_batch_commands with JSON string succeeds");
+
+        // AcceptScalarAsString on create_layer, set_layer_state, and set_system_variable
+        mockGateway.Calls.Clear();
+        CallToolResult lwRes = await granularTools["create_layer"].InvokeAsync(
+            MakeRequest(provider, "create_layer", "{\"name\":\"WALLS\",\"color_aci\":3,\"lineweight\":0.35}"));
+        AssertEqual(false, lwRes.IsError, "direct create_layer accepts numeric lineweight");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"lineweight\":\"0.35\"", StringComparison.Ordinal), "direct create_layer serializes numeric lineweight");
+
+        mockGateway.Calls.Clear();
+        CallToolResult sysVarRes = await granularTools["set_system_variable"].InvokeAsync(
+            MakeRequest(provider, "set_system_variable", "{\"name\":\"DIMSCALE\",\"value\":1.5}"));
+        AssertEqual(false, sysVarRes.IsError, "direct set_system_variable accepts numeric value");
+        AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "direct set_system_variable posts to sysvar");
+
+        // Legacy camelCase and *Json alias acceptance during migration
+        mockGateway.Calls.Clear();
+        CallToolResult legacyRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elementsJson\":[{\"type\":\"line\",\"x1\":0,\"y1\":0,\"x2\":4,\"y2\":0}],\"defaultLayer\":\"LEGACY\"}"));
+        AssertEqual(false, legacyRes.IsError, "direct draw_batch_geometry accepts legacy elementsJson and defaultLayer");
+        AssertEqual("POST:batch", mockGateway.Calls[^1].Route, "legacy alias call posts to batch");
+
+        // Duplicate binding rejection, missing required, unexpected keys -> IsError = true
+        CallToolResult dupRes = await granularTools["draw_batch_geometry"].InvokeAsync(
+            MakeRequest(provider, "draw_batch_geometry", "{\"elements\":[],\"elementsJson\":\"[]\"}"));
+        AssertEqual(true, dupRes.IsError, "direct call rejects duplicate canonical + legacy parameter binding with IsError=true");
+
+        CallToolResult missingRes = await granularTools["create_layer"].InvokeAsync(
+            MakeRequest(provider, "create_layer", "{}"));
+        AssertEqual(true, missingRes.IsError, "direct call rejects missing required parameter with IsError=true");
+
+        CallToolResult unexpectedRes = await granularTools["create_layer"].InvokeAsync(
+            MakeRequest(provider, "create_layer", "{\"name\":\"WALLS\",\"bogus\":1}"));
+        AssertEqual(true, unexpectedRes.IsError, "direct call rejects unexpected parameter with IsError=true");
+
+        // Exception & cancellation handling in direct adapter
+        var faultyServices = new ServiceCollection();
+        faultyServices.AddMcpServer().WithConfiguredAutoCADTools(ToolMode.Granular, OutputFormat.Compact, [typeof(FaultyFakeTools)]);
+        using var faultyProvider = faultyServices.BuildServiceProvider();
+        var faultyTools = faultyProvider.GetRequiredService<IOptions<McpServerOptions>>().Value.ToolCollection!
+            .ToDictionary(t => t.ProtocolTool.Name, StringComparer.Ordinal);
+
+        CallToolResult bombRes = await faultyTools["async_bomb"].InvokeAsync(MakeRequest(faultyProvider, "async_bomb"));
+        AssertEqual(true, bombRes.IsError, "direct adapter converts async tool exception to IsError=true");
+
+        CallToolResult unreqCancelRes = await faultyTools["unrequested_cancel"].InvokeAsync(MakeRequest(faultyProvider, "unrequested_cancel"));
+        AssertEqual(true, unreqCancelRes.IsError, "direct adapter converts unrequested OperationCanceledException to IsError=true");
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+        bool propagatedCancel = false;
+        try
+        {
+            await faultyTools["honor_caller_cancel"].InvokeAsync(MakeRequest(faultyProvider, "honor_caller_cancel"), canceledCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            propagatedCancel = true;
+        }
+
+        AssertTrue(propagatedCancel, "direct adapter propagates caller-requested OperationCanceledException");
+    }
+
     private static async Task TestStdioEndToEndAsync()
     {
         string serverDll = ResolveMcpServerDllPath();
@@ -474,6 +665,69 @@ internal static class ToolModeTests
                         AssertTrue(ctxTool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), "STDIO tools/list exposes readOnlyHint=true for autocad_context");
                     }
                 }
+
+                if (modeValue is "core" or "granular")
+                {
+                    var byName = tools.ToDictionary(t => t.GetProperty("name").GetString()!, StringComparer.Ordinal);
+                    JsonElement drawBatchProps = byName["draw_batch_geometry"].GetProperty("inputSchema").GetProperty("properties");
+                    AssertTrue(drawBatchProps.TryGetProperty("elements", out JsonElement elSchema), $"STDIO {modeValue} draw_batch_geometry exposes 'elements'");
+                    AssertTrue(drawBatchProps.TryGetProperty("default_layer", out _), $"STDIO {modeValue} draw_batch_geometry exposes 'default_layer'");
+                    AssertTrue(!drawBatchProps.TryGetProperty("elementsJson", out _), $"STDIO {modeValue} draw_batch_geometry omits 'elementsJson'");
+                    var elTypes = elSchema.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                    AssertTrue(elTypes.SetEquals(["array", "string"]), $"STDIO {modeValue} draw_batch_geometry.elements advertises array | string");
+
+                    JsonElement nativeOpsProps = byName["execute_native_batch"].GetProperty("inputSchema").GetProperty("properties");
+                    AssertTrue(nativeOpsProps.TryGetProperty("operations", out JsonElement opsSchema), $"STDIO {modeValue} execute_native_batch exposes 'operations'");
+                    AssertTrue(nativeOpsProps.TryGetProperty("rollback_on_error", out _), $"STDIO {modeValue} execute_native_batch exposes 'rollback_on_error'");
+                    var opsTypes = opsSchema.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                    AssertTrue(opsTypes.SetEquals(["array", "string"]), $"STDIO {modeValue} execute_native_batch.operations advertises array | string");
+
+                    JsonElement createLayerLw = byName["create_layer"].GetProperty("inputSchema").GetProperty("properties").GetProperty("lineweight");
+                    var lwTypes = createLayerLw.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                    AssertTrue(lwTypes.SetEquals(["string", "number", "null"]), $"STDIO {modeValue} create_layer.lineweight advertises string | number | null");
+
+                    AssertTrue(byName["get_layers"].GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), $"STDIO {modeValue} get_layers exposes readOnlyHint=true");
+                    AssertTrue(byName["delete_entities"].GetProperty("annotations").GetProperty("destructiveHint").GetBoolean(), $"STDIO {modeValue} delete_entities exposes destructiveHint=true");
+
+                    if (modeValue == "granular")
+                    {
+                        JsonElement cmdsSchema = byName["execute_batch_commands"].GetProperty("inputSchema").GetProperty("properties").GetProperty("commands");
+                        var cmdTypes = cmdsSchema.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                        AssertTrue(cmdTypes.SetEquals(["array", "string"]), "STDIO granular execute_batch_commands.commands advertises array | string");
+
+                        JsonElement sysVarVal = byName["set_system_variable"].GetProperty("inputSchema").GetProperty("properties").GetProperty("value");
+                        var valTypes = sysVarVal.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+                        AssertTrue(valTypes.SetEquals(["string", "number", "boolean"]), "STDIO granular set_system_variable.value advertises scalar anyOf");
+                    }
+                }
+            }
+
+            if (modeValue is "core" or "granular")
+            {
+                await SendAsync("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"measure_distance\",\"arguments\":{\"x1\":0,\"y1\":0,\"x2\":6,\"y2\":8}}}");
+                using (var distResp = await ReadJsonRpcAsync())
+                {
+                    AssertEqual(10, distResp.RootElement.GetProperty("id").GetInt32(), $"STDIO {modeValue} direct measure_distance id");
+                    JsonElement distResult = distResp.RootElement.GetProperty("result");
+                    AssertEqual(10.0, distResult.GetProperty("structuredContent").GetProperty("distance_2d").GetDouble(), $"STDIO {modeValue} direct measure_distance returns 10");
+                }
+
+                await SendAsync("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"draw_batch_geometry\",\"arguments\":{\"elements\":[{\"type\":\"line\",\"x1\":1,\"y1\":1,\"x2\":1,\"y2\":1}]}}}");
+                using (var batchErrResp = await ReadJsonRpcAsync())
+                {
+                    AssertEqual(11, batchErrResp.RootElement.GetProperty("id").GetInt32(), $"STDIO {modeValue} direct draw_batch_geometry native array id");
+                    JsonElement batchErrResult = batchErrResp.RootElement.GetProperty("result");
+                    AssertTrue(batchErrResult.GetProperty("isError").GetBoolean(), $"STDIO {modeValue} direct draw_batch_geometry client validation sets isError=true");
+                    string errText = batchErrResult.GetProperty("content")[0].GetProperty("text").GetString() ?? string.Empty;
+                    AssertTrue(!errText.Contains("expects a string", StringComparison.OrdinalIgnoreCase), $"STDIO {modeValue} direct draw_batch_geometry accepted native JSON array");
+                }
+
+                await SendAsync("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"draw_batch_geometry\",\"arguments\":{\"elements\":[],\"elementsJson\":\"[]\"}}}");
+                using (var dupResp = await ReadJsonRpcAsync())
+                {
+                    AssertEqual(12, dupResp.RootElement.GetProperty("id").GetInt32(), $"STDIO {modeValue} duplicate binding id");
+                    AssertTrue(dupResp.RootElement.GetProperty("result").GetProperty("isError").GetBoolean(), $"STDIO {modeValue} duplicate binding sets isError=true");
+                }
             }
 
             if (callDistanceCheck)
@@ -547,6 +801,24 @@ internal static class ToolModeTests
         var setAttrTypes = setAttrAnyOf.EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
         AssertTrue(setAttrTypes.SetEquals(["object", "string"]), "set_block_attributes.attributes_json advertises object | string");
 
+        AssertTrue(catalog.TryGetAction("create_layer", out ToolActionDescriptor? createLayer), "create_layer found");
+        JsonElement createLayerLwProp = createLayer!.CompoundInputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(!createLayerLwProp.TryGetProperty("type", out _), "create_layer.lineweight replaces type with anyOf");
+        var createLayerLwTypes = createLayerLwProp.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+        AssertTrue(createLayerLwTypes.SetEquals(["string", "number", "null"]), "create_layer.lineweight advertises string | number | null");
+
+        AssertTrue(catalog.TryGetAction("set_layer_state", out ToolActionDescriptor? setLayerState), "set_layer_state found");
+        JsonElement setLayerLwProp = setLayerState!.CompoundInputSchema.GetProperty("properties").GetProperty("lineweight");
+        AssertTrue(!setLayerLwProp.TryGetProperty("type", out _), "set_layer_state.lineweight replaces type with anyOf");
+        var setLayerLwTypes = setLayerLwProp.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+        AssertTrue(setLayerLwTypes.SetEquals(["string", "number", "null"]), "set_layer_state.lineweight advertises string | number | null");
+
+        AssertTrue(catalog.TryGetAction("set_system_variable", out ToolActionDescriptor? setSysVar), "set_system_variable found");
+        JsonElement setSysVarValProp = setSysVar!.CompoundInputSchema.GetProperty("properties").GetProperty("value");
+        AssertTrue(!setSysVarValProp.TryGetProperty("type", out _), "set_system_variable.value replaces type with anyOf");
+        var setSysVarValTypes = setSysVarValProp.GetProperty("anyOf").EnumerateArray().Select(e => e.GetProperty("type").GetString()).ToHashSet(StringComparer.Ordinal);
+        AssertTrue(setSysVarValTypes.SetEquals(["string", "number", "boolean"]), "set_system_variable.value advertises string | number | boolean");
+
         var mockGateway = new RecordingGatewayClient();
         var dispatcher = new CompoundDispatcher(
             catalog,
@@ -567,6 +839,71 @@ internal static class ToolModeTests
         using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("drafting", "set_block_attributes", ParseJson("{\"handle\":\"1A\",\"attributes_json\":[\"A\"]}"))))
         {
             AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "set_block_attributes rejects JSON array");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"DIMSCALE\",\"value\":\"0.5\"}"))))
+        {
+            AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "Compound set_system_variable accepts string value");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"value\":\"0.5\"", StringComparison.Ordinal), "Compound set_system_variable forwards string value");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"DIMSCALE\",\"value\":1.5}"))))
+        {
+            AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "Compound set_system_variable accepts numeric value");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"value\":\"1.5\"", StringComparison.Ordinal), "Compound set_system_variable forwards numeric value");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"ORTHOMODE\",\"value\":true}"))))
+        {
+            AssertEqual("POST:sysvar", mockGateway.Calls[^1].Route, "Compound set_system_variable accepts boolean value");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"value\":\"true\"", StringComparison.Ordinal), "Compound set_system_variable forwards boolean value");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("documents", "set_system_variable", ParseJson("{\"name\":\"DIMSCALE\",\"value\":[1]}"))))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "Compound set_system_variable rejects array value");
+            AssertTrue((doc.RootElement.GetProperty("message").GetString() ?? "").Contains("string, number, or boolean", StringComparison.Ordinal), "set_system_variable error mentions string, number, or boolean");
+            AssertEqual(0, mockGateway.Calls.Count, "Rejected set_system_variable makes zero gateway calls");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "create_layer", ParseJson("{\"name\":\"WALLS\",\"lineweight\":0.35}"))))
+        {
+            AssertEqual("POST:layers/create", mockGateway.Calls[^1].Route, "Compound create_layer accepts numeric lineweight");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"lineweight\":\"0.35\"", StringComparison.Ordinal), "Compound create_layer serializes numeric lineweight");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "create_layer", ParseJson("{\"name\":\"WALLS\",\"lineweight\":null}"))))
+        {
+            AssertEqual("POST:layers/create", mockGateway.Calls[^1].Route, "Compound create_layer accepts null lineweight");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "set_layer_state", ParseJson("{\"name\":\"WALLS\",\"lineweight\":0.5}"))))
+        {
+            AssertEqual("POST:layers/state", mockGateway.Calls[^1].Route, "Compound set_layer_state accepts numeric lineweight");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"lineweight\":\"0.50\"", StringComparison.Ordinal), "Compound set_layer_state serializes numeric lineweight");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "set_layer_state", ParseJson("{\"name\":\"WALLS\",\"action\":\"on\",\"lineweight\":null}"))))
+        {
+            AssertEqual("POST:layers/state", mockGateway.Calls[^1].Route, "Compound set_layer_state accepts null lineweight");
+        }
+
+        mockGateway.Calls.Clear();
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "create_layer", ParseJson("{\"name\":\"WALLS\",\"lineweight\":true}"))))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "Compound create_layer rejects boolean lineweight");
+            AssertTrue((doc.RootElement.GetProperty("message").GetString() ?? "").Contains("string or number", StringComparison.Ordinal), "create_layer boolean lineweight error mentions string or number");
+            AssertEqual(0, mockGateway.Calls.Count, "Rejected create_layer boolean lineweight makes zero gateway calls");
+        }
+
+        using (var doc = JsonDocument.Parse(await dispatcher.DispatchAsync("layers", "set_layer_state", ParseJson("{\"name\":\"WALLS\",\"lineweight\":false}"))))
+        {
+            AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), "Compound set_layer_state rejects boolean lineweight");
+            AssertTrue((doc.RootElement.GetProperty("message").GetString() ?? "").Contains("string or number", StringComparison.Ordinal), "set_layer_state boolean lineweight error mentions string or number");
+            AssertEqual(0, mockGateway.Calls.Count, "Rejected set_layer_state boolean lineweight makes zero gateway calls");
         }
 
         AssertThrows<InvalidOperationException>(
@@ -653,21 +990,29 @@ internal static class ToolModeTests
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Get, "_ping"),
             "GET _ping uses fast read timeout");
         AssertEqual(
-            AutoCADGatewayClient.DefaultWriteTimeoutMs,
+            AutoCADGatewayClient.DefaultWriteTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "entities/create"),
-            "standard POST uses default write timeout");
+            "standard POST uses default write timeout plus client headroom");
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "batch"),
-            "batch POST uses heavy operation timeout");
+            "batch POST uses heavy operation timeout plus client headroom");
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "plotting/pdf"),
-            "plotting/pdf POST uses heavy operation timeout");
+            "plotting/pdf POST uses heavy operation timeout plus client headroom");
         AssertEqual(
             45_000L,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "batch", 35_000),
-            "explicit timeout extends wait budget");
+            "explicit timeout extends wait budget by client headroom");
+        AssertEqual(
+            70_000L,
+            AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "plotting/pdf", 60_000),
+            "explicit 60s timeout adds 10s client headroom");
+        AssertEqual(
+            40_000L,
+            AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "lisp/eval", 15_000),
+            "short explicit timeout respects 40s floor");
 
         var draftingTools = new DraftingTools(mockGateway);
         using (var doc = JsonDocument.Parse(await draftingTools.CreateDimension("aligned", 0, 0, 10, 0, textHeight: 0)))
@@ -724,9 +1069,19 @@ internal static class ToolModeTests
         await execTools.LoadLispFile(@"C:\scripts\tunnel.lsp", timeoutMs: 90_000);
         AssertEqual("POST:lisp/load", mockGateway.Calls[^1].Route, "LoadLispFile posts to lisp/load");
         AssertTrue(mockGateway.Calls[^1].Body.Contains("\"timeout_ms\":90000", StringComparison.Ordinal), "LoadLispFile sends timeout_ms");
+        AssertEqual<int?>(90_000, mockGateway.Calls[^1].TimeoutMs, "LoadLispFile propagates explicit timeoutMs to PostJsonAsync");
+
+        await execTools.EvaluateLisp("(+ 1 2)", timeoutMs: 25_000);
+        AssertEqual("POST:lisp/eval", mockGateway.Calls[^1].Route, "EvaluateLisp posts to lisp/eval");
+        AssertEqual<int?>(25_000, mockGateway.Calls[^1].TimeoutMs, "EvaluateLisp propagates explicit timeoutMs to PostJsonAsync");
+
+        await plottingTools.ExportPdf("PLAN A3", @"C:\out\plan.pdf");
+        AssertEqual("POST:plotting/pdf", mockGateway.Calls[^1].Route, "ExportPdf posts to plotting/pdf");
+        AssertEqual<int?>(60_000, mockGateway.Calls[^1].TimeoutMs, "ExportPdf passes 60000 ms timeoutMs to PostJsonAsync");
 
         await execTools.RegenAll();
         AssertEqual("POST:session/regen", mockGateway.Calls[^1].Route, "RegenAll posts to session/regen");
+        AssertEqual<int?>(null, mockGateway.Calls[^1].TimeoutMs, "RegenAll leaves explicit timeoutMs unset");
 
         var layerTools = new LayerTools(mockGateway);
         await layerTools.SetLayerState("AXIS", colorAci: 1, linetype: "DASHED", lineweight: "0.35");
@@ -773,13 +1128,161 @@ internal static class ToolModeTests
         AssertTrue(mockGateway.Calls[^1].Body.Contains("\"space\":\"paper\"", StringComparison.Ordinal), "InsertRasterImage infers paper space when layoutName is supplied without explicit space");
 
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "documents/save"),
-            "documents/save uses heavy operation timeout");
+            "documents/save uses heavy operation timeout plus client headroom");
         AssertEqual(
-            AutoCADGatewayClient.HeavyOperationTimeoutMs,
+            AutoCADGatewayClient.HeavyOperationTimeoutMs + AutoCADGatewayClient.ClientHeadroomMs,
             AutoCADGatewayClient.ResolveTimeoutMs(HttpMethod.Post, "lisp/load"),
-            "lisp/load uses heavy operation timeout");
+            "lisp/load uses heavy operation timeout plus client headroom");
+    }
+
+    private static async Task TestSecurityPolicyAndAnnotationParityAsync()
+    {
+        string[] newlyDestructiveTools =
+        [
+            "allow_edit_document",
+            "export_pdf",
+            "set_system_variable",
+            "configure_drawing_units",
+            "define_block",
+            "transform_entities",
+        ];
+
+        foreach (string tool in newlyDestructiveTools)
+        {
+            ToolAnnotationSpec spec = ToolAnnotationPolicy.ResolveForTool(tool);
+            AssertTrue(!spec.ReadOnly, $"{tool} must not be ReadOnly");
+            AssertTrue(spec.Destructive, $"{tool} must be Destructive");
+            AssertTrue(!spec.Idempotent, $"{tool} must not be Idempotent");
+        }
+
+        AssertTrue(ToolAnnotationPolicy.ResolveForTool("export_pdf").OpenWorld, "export_pdf remains OpenWorld");
+
+        var catalog = new AutoCADToolCatalog();
+        string[] plottingTools = catalog.AllActions
+            .Where(a => a.Domain == "plotting")
+            .Select(a => a.AliasOf ?? a.Name)
+            .ToArray();
+        ToolAnnotationSpec plotCompound = ToolAnnotationPolicy.ResolveForCompoundDomain(plottingTools);
+        AssertTrue(plotCompound.Destructive, "autocad_plotting aggregates destructive export_pdf");
+        AssertTrue(plotCompound.OpenWorld, "autocad_plotting remains open-world");
+
+        string[] expectedBlockedSysvars =
+        [
+            "TRUSTEDPATHS",
+            "TRUSTEDDOMAINS",
+            "SECURELOAD",
+            "LEGACYCODESEARCH",
+            "SAFEMODE",
+            "ACAD",
+            "ACADPREFIX",
+            "APPAUTOLOAD",
+            "DEMANDLOAD",
+            "LOGFILENAME",
+            "LOGFILEMODE",
+            "SAVEFILEPATH",
+            "ACADLSPASDOC",
+            "LISPINIT",
+            "FILEDIA",
+            "CMDDIA",
+            "SCRIPTCALL",
+            "EXPERT",
+            "QAFLAGS",
+        ];
+
+        AssertEqual(19, expectedBlockedSysvars.Length, "19 blocked system variables expected");
+        foreach (string sysvar in expectedBlockedSysvars)
+        {
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable(sysvar), $"{sysvar} must be blocked");
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable(sysvar.ToLowerInvariant()), $"lowercase {sysvar} must be blocked");
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable("_" + sysvar), $"_{sysvar} must be blocked");
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable("." + sysvar), $".{sysvar} must be blocked");
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable("_." + sysvar), $"_.{sysvar} must be blocked");
+        }
+
+        var mockGateway = new RecordingGatewayClient();
+        var docTools = new DocumentTools(mockGateway);
+        await docTools.CloseDocument(save: true);
+        AssertEqual("POST:documents/close", mockGateway.Calls[^1].Route, "CloseDocument posts to documents/close");
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"overwrite\":false", StringComparison.Ordinal), "CloseDocument defaults overwrite to false");
+
+        await docTools.CloseDocument(save: true, overwrite: true);
+        AssertTrue(mockGateway.Calls[^1].Body.Contains("\"overwrite\":true", StringComparison.Ordinal), "CloseDocument forwards overwrite=true");
+
+        if (OperatingSystem.IsWindows())
+        {
+            var plotTools = new PlottingTools(mockGateway);
+            await plotTools.ExportPdf("Layout1", @"C:\out\sheet.pdf");
+            AssertEqual("POST:plotting/pdf", mockGateway.Calls[^1].Route, "ExportPdf posts to plotting/pdf");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"overwrite\":false", StringComparison.Ordinal), "ExportPdf defaults overwrite to false");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"create_directories\":false", StringComparison.Ordinal), "ExportPdf defaults create_directories to false");
+
+            await plotTools.ExportPdf("Layout1", @"C:\out\sheet.pdf", overwrite: true, createDirectories: true);
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"overwrite\":true", StringComparison.Ordinal), "ExportPdf forwards overwrite=true");
+            AssertTrue(mockGateway.Calls[^1].Body.Contains("\"create_directories\":true", StringComparison.Ordinal), "ExportPdf forwards create_directories=true");
+        }
+
+        // Cross-language parity check between C# Contracts and Python MCP server policy tables.
+        string repoRoot = ResolveRepoRootPath();
+        string pyToolModePath = Path.Combine(repoRoot, "AutoCAD.McpPython", "src", "autocad_mcp", "tool_mode.py");
+        string pyPolicyPath = Path.Combine(repoRoot, "AutoCAD.McpPython", "src", "autocad_mcp", "policy.py");
+        string csToolAnnPath = Path.Combine(repoRoot, "AutoCAD.Gateway.Contracts", "ToolAnnotationPolicy.cs");
+        string csSecPolicyPath = Path.Combine(repoRoot, "AutoCAD.Gateway.Contracts", "SecurityPolicy.cs");
+
+        AssertTrue(File.Exists(pyToolModePath), "Python tool_mode.py exists for parity check");
+        AssertTrue(File.Exists(pyPolicyPath), "Python policy.py exists for parity check");
+
+        string pyToolModeSrc = File.ReadAllText(pyToolModePath);
+        string pyPolicySrc = File.ReadAllText(pyPolicyPath);
+        string csToolAnnSrc = File.ReadAllText(csToolAnnPath);
+        string csSecPolicySrc = File.ReadAllText(csSecPolicyPath);
+
+        static HashSet<string> ExtractQuotedStrings(string source, string pattern, string label)
+        {
+            Match m = Regex.Match(source, pattern, RegexOptions.Singleline);
+            AssertTrue(m.Success, $"Found {label} block for parity check");
+            return Regex.Matches(m.Groups[1].Value, "\"([^\"]+)\"")
+                .Select(x => x.Groups[1].Value)
+                .ToHashSet(StringComparer.Ordinal);
+        }
+
+        var csReadOnly = ExtractQuotedStrings(csToolAnnSrc, @"ReadOnlyTools\s*=\s*new\([^)]*\)\s*\{(.*?)\};", "C# ReadOnlyTools");
+        var pyReadOnly = ExtractQuotedStrings(pyToolModeSrc, @"_READ_ONLY_TOOLS\s*=\s*frozenset\(\{(.*?)\}\)", "Python _READ_ONLY_TOOLS");
+        AssertTrue(csReadOnly.SetEquals(pyReadOnly), "C# ReadOnlyTools matches Python _READ_ONLY_TOOLS");
+
+        var csDestructive = ExtractQuotedStrings(csToolAnnSrc, @"DestructiveTools\s*=\s*new\([^)]*\)\s*\{(.*?)\};", "C# DestructiveTools");
+        var pyDestructive = ExtractQuotedStrings(pyToolModeSrc, @"_DESTRUCTIVE_TOOLS\s*=\s*frozenset\(\{(.*?)\}\)", "Python _DESTRUCTIVE_TOOLS");
+        AssertTrue(csDestructive.SetEquals(pyDestructive), "C# DestructiveTools matches Python _DESTRUCTIVE_TOOLS");
+
+        var csOpenWorld = ExtractQuotedStrings(csToolAnnSrc, @"OpenWorldTools\s*=\s*new\([^)]*\)\s*\{(.*?)\};", "C# OpenWorldTools");
+        var pyOpenWorld = ExtractQuotedStrings(pyToolModeSrc, @"_OPEN_WORLD_TOOLS\s*=\s*frozenset\(\{(.*?)\}\)", "Python _OPEN_WORLD_TOOLS");
+        AssertTrue(csOpenWorld.SetEquals(pyOpenWorld), "C# OpenWorldTools matches Python _OPEN_WORLD_TOOLS");
+
+        var csIdempotent = ExtractQuotedStrings(csToolAnnSrc, @"IdempotentMutators\s*=\s*new\([^)]*\)\s*\{(.*?)\};", "C# IdempotentMutators");
+        var pyIdempotent = ExtractQuotedStrings(pyToolModeSrc, @"_IDEMPOTENT_MUTATORS\s*=\s*frozenset\(\{(.*?)\}\)", "Python _IDEMPOTENT_MUTATORS");
+        AssertTrue(csIdempotent.SetEquals(pyIdempotent), "C# IdempotentMutators matches Python _IDEMPOTENT_MUTATORS");
+
+        var csBlocked = ExtractQuotedStrings(csSecPolicySrc, @"BlockedSystemVariables\s*=\s*\[(.*?)\];", "C# BlockedSystemVariables");
+        var pyBlocked = ExtractQuotedStrings(pyPolicySrc, @"BLOCKED_SYSTEM_VARIABLES\s*=\s*frozenset\(\{(.*?)\}\)", "Python BLOCKED_SYSTEM_VARIABLES");
+        AssertEqual(19, csBlocked.Count, "C# BlockedSystemVariables has 19 entries");
+        AssertTrue(csBlocked.SetEquals(pyBlocked), "C# BlockedSystemVariables matches Python BLOCKED_SYSTEM_VARIABLES");
+    }
+
+    private static string ResolveRepoRootPath()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir, "AutoCAD_Integration.slnx")))
+            {
+                return dir;
+            }
+
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate repository root containing AutoCAD_Integration.slnx.");
     }
 
     private static string ResolveMcpServerDllPath()

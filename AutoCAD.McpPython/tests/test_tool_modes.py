@@ -522,10 +522,10 @@ async def test_gateway_client_pooling_timeouts_and_get_retry(tmp_path: Path, mon
 
     client = AutoCADGatewayClient(port=5055, token="tok-pool", instance_dir=tmp_path)
     assert client.resolve_timeout("GET", "context/info") == 10.0
-    assert client.resolve_timeout("POST", "entities/create") == 30.0
-    assert client.resolve_timeout("POST", "batch") == 60.0
-    assert client.resolve_timeout("POST", "plotting/pdf") == 60.0
-    assert client.resolve_timeout("POST", "batch", explicit_timeout=95.0) == 95.0
+    assert client.resolve_timeout("POST", "entities/create") == 40.0
+    assert client.resolve_timeout("POST", "batch") == 70.0
+    assert client.resolve_timeout("POST", "plotting/pdf") == 70.0
+    assert client.resolve_timeout("POST", "batch", explicit_timeout=95.0) == 105.0
 
     created_clients = 0
     seen_calls: list[tuple[str, str]] = []
@@ -611,3 +611,188 @@ async def test_create_dimension_metric_sizing_validation(monkeypatch: pytest.Mon
     assert captured[0][1]["text_height"] == 0.28
     assert captured[0][1]["arrow_size"] == 0.2
     assert captured[0][1]["dim_scale"] == 1.0
+
+
+def test_destructive_annotations_blocked_sysvars_and_csharp_parity() -> None:
+    import re
+
+    from autocad_mcp.policy import BLOCKED_SYSTEM_VARIABLES, is_blocked_sysvar
+    from autocad_mcp.tool_mode import (
+        _DESTRUCTIVE_TOOLS,
+        _IDEMPOTENT_MUTATORS,
+        _OPEN_WORLD_TOOLS,
+        _READ_ONLY_TOOLS,
+        resolve_compound_annotations,
+        resolve_tool_annotations,
+    )
+
+    newly_destructive = (
+        "allow_edit_document",
+        "export_pdf",
+        "set_system_variable",
+        "configure_drawing_units",
+        "define_block",
+        "transform_entities",
+    )
+    for tool_name in newly_destructive:
+        ann = resolve_tool_annotations(tool_name)
+        assert ann.readOnlyHint is False, f"{tool_name} must not be read-only"
+        assert ann.destructiveHint is True, f"{tool_name} must be destructive"
+        assert ann.idempotentHint is False, f"{tool_name} must not be idempotent"
+
+    assert resolve_tool_annotations("export_pdf").openWorldHint is True
+    assert resolve_compound_annotations("plotting", catalog).destructiveHint is True
+
+    expected_blocked_sysvars = frozenset({
+        "TRUSTEDPATHS",
+        "TRUSTEDDOMAINS",
+        "SECURELOAD",
+        "LEGACYCODESEARCH",
+        "SAFEMODE",
+        "ACAD",
+        "ACADPREFIX",
+        "APPAUTOLOAD",
+        "DEMANDLOAD",
+        "LOGFILENAME",
+        "LOGFILEMODE",
+        "SAVEFILEPATH",
+        "ACADLSPASDOC",
+        "LISPINIT",
+        "FILEDIA",
+        "CMDDIA",
+        "SCRIPTCALL",
+        "EXPERT",
+        "QAFLAGS",
+    })
+    assert len(expected_blocked_sysvars) == 19
+    assert BLOCKED_SYSTEM_VARIABLES == expected_blocked_sysvars
+    for var in expected_blocked_sysvars:
+        assert is_blocked_sysvar(var) is True
+        assert is_blocked_sysvar(var.lower()) is True
+        assert is_blocked_sysvar(f"_{var}") is True
+        assert is_blocked_sysvar(f".{var}") is True
+        assert is_blocked_sysvar(f"_.{var}") is True
+
+    # Cross-language parity against C# Contracts when running inside the monorepo.
+    repo_root = Path(__file__).resolve().parents[2]
+    cs_tool_ann = repo_root / "AutoCAD.Gateway.Contracts" / "ToolAnnotationPolicy.cs"
+    cs_sec_policy = repo_root / "AutoCAD.Gateway.Contracts" / "SecurityPolicy.cs"
+    assert cs_tool_ann.is_file(), "Expected AutoCAD.Gateway.Contracts/ToolAnnotationPolicy.cs"
+    assert cs_sec_policy.is_file(), "Expected AutoCAD.Gateway.Contracts/SecurityPolicy.cs"
+
+    cs_tool_src = cs_tool_ann.read_text(encoding="utf-8")
+    cs_sec_src = cs_sec_policy.read_text(encoding="utf-8")
+
+    def _extract_cs_set(src: str, pattern: str) -> frozenset[str]:
+        match = re.search(pattern, src, re.DOTALL)
+        assert match is not None, f"Could not match pattern: {pattern}"
+        return frozenset(re.findall(r'"([^"]+)"', match.group(1)))
+
+    assert _READ_ONLY_TOOLS == _extract_cs_set(cs_tool_src, r"ReadOnlyTools\s*=\s*new\([^)]*\)\s*\{(.*?)\};")
+    assert _DESTRUCTIVE_TOOLS == _extract_cs_set(cs_tool_src, r"DestructiveTools\s*=\s*new\([^)]*\)\s*\{(.*?)\};")
+    assert _OPEN_WORLD_TOOLS == _extract_cs_set(cs_tool_src, r"OpenWorldTools\s*=\s*new\([^)]*\)\s*\{(.*?)\};")
+    assert _IDEMPOTENT_MUTATORS == _extract_cs_set(cs_tool_src, r"IdempotentMutators\s*=\s*new\([^)]*\)\s*\{(.*?)\};")
+    assert BLOCKED_SYSTEM_VARIABLES == _extract_cs_set(cs_sec_src, r"BlockedSystemVariables\s*=\s*\[(.*?)\];")
+
+
+@pytest.mark.asyncio
+async def test_export_pdf_and_close_document_overwrite_opt_ins(monkeypatch: pytest.MonkeyPatch) -> None:
+    from autocad_mcp import runtime
+    from autocad_mcp.tools.documents import close_document
+    from autocad_mcp.tools.plotting import export_pdf
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_post_json(endpoint: str, payload: dict[str, Any], timeout: float | None = None) -> str:
+        captured.append((endpoint, payload))
+        return json.dumps({"status": "success", "ok": True})
+
+    monkeypatch.setattr(runtime.gateway, "post_json", fake_post_json)
+
+    await export_pdf("Layout1", r"C:\out\sheet-01.pdf")
+    assert captured[-1][0] == "plotting/pdf"
+    assert captured[-1][1]["overwrite"] is False
+    assert captured[-1][1]["create_directories"] is False
+
+    await export_pdf("Layout1", r"C:\out\sheet-01.pdf", overwrite=True, create_directories=True)
+    assert captured[-1][1]["overwrite"] is True
+    assert captured[-1][1]["create_directories"] is True
+
+    await close_document(save_as=r"C:\out\copy.dwg")
+    assert captured[-1][0] == "documents/close"
+    assert captured[-1][1]["overwrite"] is False
+
+    await close_document(save_as=r"C:\out\copy.dwg", overwrite=True)
+    assert captured[-1][1]["overwrite"] is True
+
+
+@pytest.mark.asyncio
+async def test_gateway_client_timeout_error_code_and_lisp_timeout_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from autocad_mcp import runtime
+    from autocad_mcp.client import AutoCADGatewayClient
+    from autocad_mcp.tools.execution import evaluate_lisp, load_lisp_file
+
+    client = AutoCADGatewayClient(port=5055, token="tok-timeout", instance_dir=tmp_path)
+    timeout_exc_by_path = {
+        "/context/info": httpx.ReadTimeout("read timed out"),
+        "/execute": httpx.WriteTimeout("write timed out"),
+        "/plotting/pdf": httpx.PoolTimeout("pool timed out"),
+        "/entities/create": httpx.HTTPError("generic transport failure"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        exc = timeout_exc_by_path[request.url.path]
+        raise exc
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+
+    def patched_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return orig_async_client(*args, **kwargs)
+
+    monkeypatch.setattr("autocad_mcp.client.httpx.AsyncClient", patched_async_client)
+
+    try:
+        res_get = json.loads(await client.get_context("context/info"))
+        assert res_get["status"] == "error"
+        assert res_get["ok"] is False
+        assert res_get["error"]["code"] == "timeout"
+
+        res_exec = json.loads(await client.execute_command("_.REGEN\n"))
+        assert res_exec["status"] == "error"
+        assert res_exec["ok"] is False
+        assert res_exec["error"]["code"] == "timeout"
+
+        res_post = json.loads(await client.post_json("plotting/pdf", {"output_path": "out.pdf"}, timeout=60.0))
+        assert res_post["status"] == "error"
+        assert res_post["ok"] is False
+        assert res_post["error"]["code"] == "timeout"
+        assert "70s" in res_post["error"]["message"]
+
+        res_other = json.loads(await client.post_json("entities/create", {"type": "line"}))
+        assert res_other["status"] == "error"
+        assert res_other["error"]["code"] == "gateway_error"
+    finally:
+        await client.aclose()
+
+    recorded: list[tuple[str, dict[str, Any], float | None]] = []
+
+    async def fake_post_json(endpoint: str, payload: dict[str, Any], timeout: float | None = None) -> str:
+        recorded.append((endpoint, payload, timeout))
+        return json.dumps({"status": "success", "ok": True})
+
+    monkeypatch.setattr(runtime.gateway, "post_json", fake_post_json)
+
+    await evaluate_lisp("(+ 1 2)", timeout_ms=45_000)
+    assert recorded[-1][0] == "lisp/eval"
+    assert recorded[-1][1]["timeout_ms"] == 45_000
+    assert recorded[-1][2] == 45.0
+
+    await load_lisp_file(r"C:\scripts\sample.lsp", timeout_ms=90_000)
+    assert recorded[-1][0] == "lisp/load"
+    assert recorded[-1][1]["timeout_ms"] == 90_000
+    assert recorded[-1][2] == 90.0

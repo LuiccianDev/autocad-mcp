@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Runtime;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
 using AutoCAD.Gateway.Core.Models;
@@ -40,9 +42,12 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         Acad.Read(ctx =>
         {
             var entityCounts = new Dictionary<string, int>();
+            RXClass entityClass = DatabaseHelpers.EntityRxClass;
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId objId in btr)
             {
                 if (objId.IsNull || objId.IsErased)
@@ -50,9 +55,36 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
+
+                RXClass? rxClass = objId.ObjectClass;
+                if (rxClass is not null)
+                {
+                    if (!rxClass.IsDerivedFrom(entityClass))
+                    {
+                        continue;
+                    }
+
+                    if (DatabaseHelpers.TryGetCachedClrTypeName(rxClass, out string? cachedType))
+                    {
+                        entityCounts[cachedType] = entityCounts.TryGetValue(cachedType, out int existingCount) ? existingCount + 1 : 1;
+                        continue;
+                    }
+                }
                 if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent)
                 {
                     string type = ent.GetType().Name;
+                    if (rxClass is not null)
+                    {
+                        DatabaseHelpers.CacheClrTypeName(rxClass, type);
+                    }
+
                     entityCounts[type] = entityCounts.TryGetValue(type, out int c) ? c + 1 : 1;
                 }
             }
@@ -62,6 +94,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = entityCounts,
+                truncated,
+                limit = SecurityPolicy.MaxContextEntitiesScan,
             }, GatewayProtocol.WireJsonOptions);
         });
 
@@ -90,6 +124,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         {
             var list = new List<LayerInfo>();
             var lt = (LayerTable)ctx.Tr.GetObject(ctx.Db.LayerTableId, OpenMode.ForRead);
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId id in lt)
             {
                 if (id.IsNull || id.IsErased)
@@ -97,6 +133,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (list.Count >= SecurityPolicy.MaxContextLayers || scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
                 if (ctx.Tr.GetObject(id, OpenMode.ForRead, false) is LayerTableRecord ltr)
                 {
                     string ltName = "Continuous";
@@ -126,6 +169,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = list,
+                truncated,
+                limit = SecurityPolicy.MaxContextLayers,
             }, GatewayProtocol.WireJsonOptions);
         });
 
@@ -158,9 +203,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         Acad.Read(ctx =>
         {
             var list = new List<TextEntityInfo>();
+            RXClass dbTextClass = DatabaseHelpers.DBTextRxClass;
+            RXClass mTextClass = DatabaseHelpers.MTextRxClass;
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId objId in btr)
             {
                 if (objId.IsNull || objId.IsErased)
@@ -168,6 +217,21 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (list.Count >= SecurityPolicy.MaxContextTexts || scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
+
+                RXClass? rxClass = objId.ObjectClass;
+                if (rxClass is not null &&
+                    !rxClass.IsDerivedFrom(dbTextClass) &&
+                    !rxClass.IsDerivedFrom(mTextClass))
+                {
+                    continue;
+                }
                 DBObject ent = ctx.Tr.GetObject(objId, OpenMode.ForRead, false);
                 if (ent is DBText dbText)
                 {
@@ -198,6 +262,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = list,
+                truncated,
+                limit = SecurityPolicy.MaxContextTexts,
             }, GatewayProtocol.WireJsonOptions);
         });
 
@@ -207,6 +273,8 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         {
             var list = new List<string>();
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
+            int scanned = 0;
+            bool truncated = false;
             foreach (ObjectId objId in bt)
             {
                 if (objId.IsNull || objId.IsErased)
@@ -214,6 +282,13 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                     continue;
                 }
 
+                if (list.Count >= SecurityPolicy.MaxContextBlocks || scanned >= SecurityPolicy.MaxContextEntitiesScan)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                scanned++;
                 if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is BlockTableRecord btr &&
                     !btr.IsAnonymous &&
                     !btr.IsLayout)
@@ -227,11 +302,19 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 status = "success",
                 ok = true,
                 data = list,
+                truncated,
+                limit = SecurityPolicy.MaxContextBlocks,
             }, GatewayProtocol.WireJsonOptions);
         });
 
+    private const uint PW_RENDERFULLCONTENT = 0x00000002;
+    private const int MaxRetainedScreenshots = 20;
+
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT
@@ -243,8 +326,9 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
     }
 
     /// <inheritdoc/>
-    public Task<string> CaptureScreenshotAsync(bool inline = false) =>
-        Acad.RunOnDocumentAsync((doc, _) =>
+    public async Task<string> CaptureScreenshotAsync(bool inline = false)
+    {
+        (Bitmap bitmap, int width, int height) = await Acad.RunOnDocumentAsync((doc, _) =>
         {
             IntPtr hwnd = Autodesk.AutoCAD.ApplicationServices.Application.MainWindow?.Handle ?? IntPtr.Zero;
             if (hwnd == IntPtr.Zero && doc.Window != null)
@@ -252,37 +336,58 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
                 hwnd = doc.Window.Handle;
             }
 
-            int width;
-            int height;
-            int left;
-            int top;
-
-            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out RECT rect))
+            if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out RECT rect))
             {
-                width = rect.Right - rect.Left;
-                height = rect.Bottom - rect.Top;
-                left = rect.Left;
-                top = rect.Top;
-            }
-            else
-            {
-                var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-                width = bounds.Width;
-                height = bounds.Height;
-                left = bounds.Left;
-                top = bounds.Top;
+                throw new AcadGatewayException(
+                    "autocad_error",
+                    "AutoCAD window handle is unavailable for screenshot capture.");
             }
 
-            if (width <= 0 || height <= 0)
+            int captureWidth = rect.Right - rect.Left;
+            int captureHeight = rect.Bottom - rect.Top;
+
+            if (captureWidth <= 0 || captureHeight <= 0)
             {
                 throw new AcadGatewayException("autocad_error", "Could not determine AutoCAD window dimensions.");
             }
 
-            using var bitmap = new Bitmap(width, height);
-            using (var g = Graphics.FromImage(bitmap))
+            var capturedBitmap = new Bitmap(captureWidth, captureHeight, PixelFormat.Format32bppArgb);
+            try
             {
-                g.CopyFromScreen(left, top, 0, 0, new Size(width, height));
+                using (var g = Graphics.FromImage(capturedBitmap))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    bool captured;
+                    try
+                    {
+                        captured = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                    }
+                    finally
+                    {
+                        g.ReleaseHdc(hdc);
+                    }
+
+                    if (!captured)
+                    {
+                        throw new AcadGatewayException(
+                            "autocad_error",
+                            "Failed to capture AutoCAD window via PrintWindow (the window may be minimized or unavailable).");
+                    }
+                }
+
+                // Transfer sole ownership of the GDI+ Bitmap to the background task.
+                return (capturedBitmap, captureWidth, captureHeight);
             }
+            catch
+            {
+                capturedBitmap.Dispose();
+                throw;
+            }
+        }).ConfigureAwait(false);
+
+        return await Task.Run(() =>
+        {
+            using Bitmap ownedBitmap = bitmap;
 
             string outputDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -294,40 +399,53 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             string suffix = Guid.NewGuid().ToString("N")[..4];
             string fileName = $"autocad_capture_{DateTime.UtcNow:yyyyMMdd_HHmmss_fff}_{suffix}.png";
             string fullPath = Path.Combine(outputDir, fileName);
-            using (var fs = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-            {
-                bitmap.Save(fs, ImageFormat.Png);
-            }
 
-            string? imageBase64 = null;
-            string? mimeType = null;
-            string? inlineOmittedReason = null;
-            if (inline)
-            {
-                long byteLength = new FileInfo(fullPath).Length;
-                if (byteLength <= SecurityPolicy.MaxScreenshotInlineBytes)
-                {
-                    byte[] pngBytes = File.ReadAllBytes(fullPath);
-                    imageBase64 = Convert.ToBase64String(pngBytes);
-                    mimeType = "image/png";
-                }
-                else
-                {
-                    inlineOmittedReason = $"Screenshot size ({byteLength} bytes) exceeds inline cap ({SecurityPolicy.MaxScreenshotInlineBytes} bytes).";
-                }
-            }
-
-            return JsonSerializer.Serialize(new
-            {
-                status = "success",
-                ok = true,
-                file_path = fullPath.Replace('\\', '/'),
+            string json = GatewayIoHelpers.WriteAndSerializeScreenshot(
+                stream => ownedBitmap.Save(stream, ImageFormat.Png),
+                fullPath,
                 width,
                 height,
-                mime_type = mimeType,
-                image_base64 = imageBase64,
-                inline_omitted_reason = inlineOmittedReason,
-                timestamp = DateTime.UtcNow.ToString("o"),
-            }, GatewayProtocol.WireJsonOptions);
-        });
+                inline);
+            PruneOldScreenshots(outputDir, fullPath, MaxRetainedScreenshots);
+            return json;
+        }).ConfigureAwait(false);
+    }
+
+    private static void PruneOldScreenshots(string outputDir, string newestPath, int maxRetained)
+    {
+        try
+        {
+            string[] files = Directory.GetFiles(outputDir, "*.png");
+            if (files.Length <= maxRetained)
+            {
+                return;
+            }
+
+            var toDelete = files
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .ThenByDescending(static f => f, StringComparer.OrdinalIgnoreCase)
+                .Skip(maxRetained);
+
+            foreach (string file in toDelete)
+            {
+                if (string.Equals(file, newestPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    File.Delete(file);
+                }
+                catch
+                {
+                    // Best-effort pruning; ignore locked or concurrently removed files.
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort pruning; do not fail screenshot capture if directory enumeration fails.
+        }
+    }
 }

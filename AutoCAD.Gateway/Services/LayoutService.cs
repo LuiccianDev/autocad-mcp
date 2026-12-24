@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Globalization;
+using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -145,10 +146,12 @@ public static class LayoutService
             throw new AcadGatewayException("bad_argument", "Plot style must be a safe .ctb or .stb filename.");
         }
 
-        string plotDevice = (DatabaseHelpers.GetStringOpt(root, "plot_device") ?? "DWG To PDF.pc3").Trim();
-        if (SecurityPolicy.HasControlChars(plotDevice))
+        string plotDevice = (DatabaseHelpers.GetStringOpt(root, "plot_device") ?? PlottingPolicy.DefaultPlotDevice).Trim();
+        if (!SecurityPolicy.IsSafePlotDeviceName(plotDevice))
         {
-            throw new AcadGatewayException("bad_argument", "'plot_device' cannot contain control characters.");
+            throw new AcadGatewayException(
+                "bad_argument",
+                "'plot_device' must be a safe plotter configuration or local printer name without path separators, UNC prefixes, drive specifiers, or wildcards.");
         }
 
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
@@ -201,16 +204,26 @@ public static class LayoutService
         List<string> warnings)
     {
         PlotSettingsValidator psv = PlotSettingsValidator.Current;
-        string resolvedDevice = plotDevice;
+        if (!PlottingPolicy.TryResolveInstalledPlotDevice(
+                plotDevice,
+                psv.GetPlotDeviceList().Cast<string?>(),
+                out string resolvedDevice,
+                out string? deviceWarning) &&
+            !string.IsNullOrWhiteSpace(deviceWarning))
+        {
+            warnings.Add(deviceWarning);
+        }
+
         try
         {
-            psv.SetPlotConfigurationName(ps, plotDevice, null);
-        }
-        catch (Autodesk.AutoCAD.Runtime.Exception) when (!string.Equals(plotDevice, "DWG To PDF.pc3", StringComparison.OrdinalIgnoreCase))
-        {
-            resolvedDevice = "DWG To PDF.pc3";
             psv.SetPlotConfigurationName(ps, resolvedDevice, null);
-            warnings.Add($"Plot device '{plotDevice}' was unavailable; fell back to 'DWG To PDF.pc3'.");
+        }
+        catch (Autodesk.AutoCAD.Runtime.Exception) when (!string.Equals(resolvedDevice, PlottingPolicy.DefaultPlotDevice, StringComparison.OrdinalIgnoreCase))
+        {
+            string failedDevice = resolvedDevice;
+            resolvedDevice = PlottingPolicy.DefaultPlotDevice;
+            psv.SetPlotConfigurationName(ps, resolvedDevice, null);
+            warnings.Add($"Plot device '{failedDevice}' was unavailable; fell back to '{PlottingPolicy.DefaultPlotDevice}'.");
         }
 
         psv.RefreshLists(ps);

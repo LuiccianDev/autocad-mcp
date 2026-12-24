@@ -34,14 +34,14 @@ This document serves as an actionable cheat sheet and decision guide for develop
 | **Manage MDI documents & Edit Guard** | `list_documents`, `new_drawing`, `open_drawing`, `activate_document`, `close_document`, `allow_edit_document` (`documents`) | `document` / `file_path` / `allow` | Yes |
 | **Cancel active prompt or read/set system variables** | `cancel_command`, `get_system_variable`, `set_system_variable` (`documents`) | `name, value` | Yes |
 | **Create layout, configure A0–A4 page, viewport, title block** | `create_layout`, `configure_layout_page`, `create_viewport`, `insert_title_block` (`plotting`) | `layout_name, paper_size, scale, template` | Yes |
-| **Export layout to physical PDF file** | `export_pdf` (`plotting`) | `layout_name, pdf_path, plot_style` | Yes |
+| **Export layout to physical PDF file** | `export_pdf` (`plotting`) | `layout_name, pdf_path, plot_style, overwrite, create_directories` | Yes |
 | **Check Civil 3D runtime & list surfaces/alignments** | `check_civil3d_status`, `list_civil3d_surfaces`, `list_civil3d_alignments` (`civil3d`) | *(none)* | Yes (Civil 3D) |
 | **Query surface elevation (Z) or surface statistics** | `get_surface_elevation`, `get_civil3d_surface_stats` (`civil3d`) | `x, y, surface_name` | Yes (Civil 3D) |
 | **Sample longitudinal profile or transverse cross-section** | `sample_longitudinal_profile`, `sample_civil3d_cross_section` (`civil3d`) | `alignment_name, surface_name, interval/station` | Yes (Civil 3D) |
 | **Convert between `(X, Y)` and `(station, offset)`** | `get_alignment_station_offset`, `get_point_at_station` (`civil3d`) | `alignment_name, ...` | Yes (Civil 3D) |
 | **Create Civil 3D alignment or TIN surface** | `create_civil3d_alignment`, `create_civil3d_surface` (`civil3d`) | `name, points, radius` | Yes (Civil 3D) |
 | **Run raw CAD commands, batch commands, or AutoLISP** | `execute_command`, `execute_batch_commands`, `evaluate_lisp`, `load_lisp_file` (`execution`) | `command` / `code` / `file_path` | Yes |
-| **Zoom extents, regenerate viewports, or save DWG** | `zoom_extents`, `regen_all`, `save_drawing` (`execution`) | `file_path, overwrite, dwg_version` | Yes |
+| **Zoom extents, regenerate viewports, or save DWG** | `zoom_extents`, `regen_all`, `save_drawing` (`execution`) | `file_path, overwrite, create_directories, dwg_version` | Yes |
 
 ---
 
@@ -50,7 +50,7 @@ This document serves as an actionable cheat sheet and decision guide for develop
 ### Workflow 1: Clean Drawing Initialization & Native Drafting
 ```mermaid
 flowchart LR
-    A["new_drawing / allow_edit_document"] --> B["configure_drawing_units\n(INSUNITS=4 Meters)"]
+    A["new_drawing / AI_ALLOW_EDIT (AutoCAD console)"] --> B["configure_drawing_units\n(INSUNITS=4 Meters)"]
     B --> C["create_layer\n(ARQ-WALLS, color_aci, linetype)"]
     C --> D["draw_batch_geometry / execute_native_batch\n(Atomic ObjectARX transaction)"]
     D --> E["zoom_extents"]
@@ -97,5 +97,5 @@ flowchart LR
    Set `AUTOCAD_MCP_TOOL_MODE=compound` to expose 10 domain routers (`autocad_context` through `autocad_execution`) and inspect schemas on demand with `action="help"`.
 3. **Leverage Local Analytical Tools First:**
    Call `measure_distance` and `calculate_polygon_area` before mutating CAD geometry; both run locally with zero Gateway roundtrips.
-4. **Respect Edit Guard & Revisions:**
-   If a mutation returns `edit_guard_blocked`, authorize the drawing with `allow_edit_document` or create a fresh sheet with `new_drawing`. If `revision_conflict` occurs, re-query handles via `query_entities`.
+4. **Respect Edit Guard, Restricted Mode & Revisions:**
+   Edit Guard and Restricted Mode are enabled by default. If a mutation returns `edit_guard`, ask the AutoCAD operator to run `AI_ALLOW_EDIT` in the AutoCAD command line or create a fresh sheet with `new_drawing`. If `/execute` or `/lisp/*` returns `restricted_mode`, the operator can opt out with `AI_RESTRICTED_MODE` or `AUTOCAD_GATEWAY_RESTRICTED_MODE=0`. If `revision_conflict` occurs, re-query handles via `query_entities`.

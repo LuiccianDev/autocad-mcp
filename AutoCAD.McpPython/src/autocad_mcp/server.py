@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import json
@@ -118,12 +119,22 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _close_gateway_sync() -> None:
+    try:
+        asyncio.run(gateway.aclose())
+    except Exception:
+        pass
+
+
 def main() -> None:
     """Run MCP server over standard input/output (STDIO) transport."""
     current_mode, current_format = _resolve_startup_config_or_exit()
     if current_mode != _startup_mode or current_format != _startup_format:
         configure_mcp_server(mcp, current_mode, current_format)
-    mcp.run(transport="stdio")
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        _close_gateway_sync()
 
 
 __all__ = [

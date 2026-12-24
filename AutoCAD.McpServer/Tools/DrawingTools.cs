@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
@@ -45,6 +46,11 @@ public sealed class DrawingTools
         if (!SecurityPolicy.IsValidSymbolName(defaultLayer))
         {
             return Error($"Invalid default layer name: '{defaultLayer}'.");
+        }
+
+        if (Encoding.UTF8.GetByteCount(elementsJson) > GatewayProtocol.MaxBodyBytes)
+        {
+            return Error($"'elementsJson' exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).");
         }
 
         JsonDocument doc;

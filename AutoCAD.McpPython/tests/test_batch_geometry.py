@@ -66,3 +66,23 @@ def test_build_batch_geometry_invalid_coords():
     ]
     with pytest.raises(ValueError, match="zero length"):
         build_batch_geometry_lisp(elements)
+
+
+def test_build_batch_geometry_sanitizes_text_control_bytes():
+    elements = [
+        {
+            "type": "text",
+            "text": "ROOM\x03_1\x1b_A\x00\x07",
+            "x": 1,
+            "y": 2,
+            "height": 0.3,
+            "layer": "ARCH-TEXTS",
+        }
+    ]
+    lisp_code, summary = build_batch_geometry_lisp(elements, default_layer="0")
+    assert summary["total"] == 1
+    assert '"ROOM_1_A"' in lisp_code
+    assert "\x00" not in lisp_code
+    assert "\x03" not in lisp_code
+    assert "\x1b" not in lisp_code
+    assert "\x07" not in lisp_code

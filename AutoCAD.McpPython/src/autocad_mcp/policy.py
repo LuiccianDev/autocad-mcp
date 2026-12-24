@@ -7,7 +7,12 @@ import math
 import ntpath
 import re
 from typing import Any
-from autocad_mcp.cad_math import all_finite, is_valid_symbol_name, normalize_batch_element
+from autocad_mcp.cad_math import (
+    MAX_GEOMETRY_VERTICES,
+    all_finite,
+    is_valid_symbol_name,
+    normalize_batch_element,
+)
 
 RASTER_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif")
 DWG_VERSIONS = frozenset({
@@ -34,7 +39,6 @@ MAX_PROFILE_SAMPLES = 500
 MAX_TABLE_ROWS = 200
 MAX_TABLE_COLS = 50
 MAX_CROSS_SECTION_SAMPLES = 200
-MAX_GEOMETRY_VERTICES = 10_000
 MAX_JSON_INPUT_BYTES = 16 * 1024 * 1024
 MIN_LISP_TIMEOUT_MS = 250
 DEFAULT_LISP_TIMEOUT_MS = 15_000
@@ -58,6 +62,13 @@ BLOCKED_SYSTEM_VARIABLES = frozenset({
     "LOGFILENAME",
     "LOGFILEMODE",
     "SAVEFILEPATH",
+    "ACADLSPASDOC",
+    "LISPINIT",
+    "FILEDIA",
+    "CMDDIA",
+    "SCRIPTCALL",
+    "EXPERT",
+    "QAFLAGS",
 })
 
 _RESERVED_DEVICE_NAMES = frozenset({
@@ -117,9 +128,12 @@ def validate_local_file_path(
     if not path or not path.strip():
         return False, "", "File path cannot be empty."
 
+    if has_control_chars(path):
+        return False, "", "File path contains invalid or control characters."
+
     trimmed = path.strip()
     for ch in trimmed:
-        if ord(ch) < 0x20 or ch in ('\0', '"', '<', '>', '|', '*', '?'):
+        if ch in ('"', '<', '>', '|', '*', '?'):
             return False, "", "File path contains invalid or control characters."
 
     if trimmed.startswith(("\\\\", "//", "\\/", "/\\")):
@@ -131,9 +145,11 @@ def validate_local_file_path(
 
     segments = [s for s in trimmed.replace("/", "\\").split("\\") if s]
     for seg in segments:
-        if seg == ".." or seg.endswith("."):
-            return False, "", "Path traversal ('..') or trailing-dot segments are not permitted."
-        stem = seg.split(".", 1)[0].upper()
+        if seg == ".":
+            continue
+        if seg == ".." or seg.endswith((".", " ")):
+            return False, "", "Path traversal ('..') or trailing-dot/space segments are not permitted."
+        stem = seg.split(".", 1)[0].rstrip(" ").upper()
         if stem in _RESERVED_DEVICE_NAMES:
             return False, "", f"Reserved Windows device name '{stem}' is not permitted in paths."
 
@@ -159,7 +175,7 @@ def validate_local_file_path(
 
 def is_safe_plot_style_name(plot_style: str | None, *, allow_spaces: bool = False) -> bool:
     """Return True when plot_style is a safe .ctb or .stb filename without path or prompt injection chars."""
-    if not plot_style or not plot_style.strip():
+    if not plot_style or not plot_style.strip() or has_control_chars(plot_style):
         return False
 
     trimmed = plot_style.strip()
@@ -167,17 +183,42 @@ def is_safe_plot_style_name(plot_style: str | None, *, allow_spaces: bool = Fals
         return False
 
     for c in trimmed:
-        if ord(c) < 0x20 or c in ('~', '?', '\\', '/', ':', '"', '<', '>', '|', '*', ';', ',', '=', '`'):
+        if c in ('~', '?', '\\', '/', ':', '"', '<', '>', '|', '*', ';', ',', '=', '`'):
             return False
         if not allow_spaces and c.isspace():
             return False
 
-    stem = trimmed.split(".", 1)[0].upper()
+    stem = trimmed.split(".", 1)[0].rstrip(" ").upper()
     if stem in _RESERVED_DEVICE_NAMES:
         return False
 
     ext = ntpath.splitext(trimmed)[1].lower()
     return ext in (".ctb", ".stb")
+
+
+def is_safe_plot_device_name(plot_device: str | None) -> bool:
+    """Return True when plot_device is a safe local .pc3 or printer name without path, UNC, or wildcard chars."""
+    if not plot_device or not plot_device.strip():
+        return False
+
+    trimmed = plot_device.strip()
+    if len(trimmed) > 255 or trimmed == "." or ".." in trimmed:
+        return False
+
+    for c in trimmed:
+        code = ord(c)
+        if (
+            code < 0x20
+            or 0x7F <= code <= 0x9F
+            or c in ("~", "?", "\\", "/", ":", '"', "<", ">", "|", "*", ";", ",", "=", "`")
+        ):
+            return False
+
+    stem = trimmed.split(".", 1)[0].strip().upper()
+    if stem in _RESERVED_DEVICE_NAMES:
+        return False
+
+    return True
 
 
 def is_safe_layout_name(layout_name: str | None, *, allow_spaces: bool = False) -> bool:
@@ -459,6 +500,7 @@ __all__ = [
     "has_control_chars",
     "is_blocked_sysvar",
     "is_safe_layout_name",
+    "is_safe_plot_device_name",
     "is_safe_plot_style_name",
     "is_valid_entity_handle",
     "is_valid_layer_linetype_name",

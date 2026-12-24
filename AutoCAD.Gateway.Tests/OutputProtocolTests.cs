@@ -1,6 +1,10 @@
 using System;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.McpServer.Server;
@@ -22,6 +26,7 @@ internal static class OutputProtocolTests
     {
         run("OutputFormatParser parses empty, case-insensitive formats, env vars, and rejects invalid values", TestOutputFormatParser);
         await runAsync("ToolAnnotationPolicy and McpResultAdapter enforce isError, ImageContent, annotations, and compact token reduction", TestOutputProtocolAndAnnotationsAsync);
+        await runAsync("AutoCADGatewayClient wraps non-envelope HTTP 4xx/5xx JSON and DocumentTools emits invalid_path and forbidden codes", TestGatewayHttpEnvelopesAndDocumentToolCodesAsync);
     }
 
     private static void TestOutputFormatParser()
@@ -211,6 +216,37 @@ internal static class OutputProtocolTests
         string entitiesOut = ((TextContentBlock)compactEntities.Content[0]).Text!;
         AssertTrue(entitiesOut.Contains("Entities (1/12)", StringComparison.Ordinal) && entitiesOut.Contains("len:4.5", StringComparison.Ordinal), "compact entities reads total_matched and nested geometry.length");
 
+        string rawEntitiesNoTotal = JsonSerializer.Serialize(new
+        {
+            status = "success",
+            ok = true,
+            total_matched = (int?)null,
+            offset = 0,
+            count = 1,
+            has_more = true,
+            next_cursor = "1",
+            entities = new object[]
+            {
+                new
+                {
+                    handle = "1F4",
+                    type = "Line",
+                    layer = "WALLS",
+                    space = "model",
+                    color_index = 1,
+                    geometry = new { length = 4.5 },
+                },
+            },
+        });
+        CallToolResult compactEntitiesNoTotal = McpResultAdapter.Adapt("query_entities", rawEntitiesNoTotal, OutputFormat.Compact);
+        string entitiesNoTotalOut = ((TextContentBlock)compactEntitiesNoTotal.Content[0]).Text!;
+        AssertTrue(
+            entitiesNoTotalOut.Contains("Entities (1)", StringComparison.Ordinal) &&
+            !entitiesNoTotalOut.Contains("Entities (1/", StringComparison.Ordinal) &&
+            entitiesNoTotalOut.Contains("has_more: true", StringComparison.Ordinal) &&
+            entitiesNoTotalOut.Contains("len:4.5", StringComparison.Ordinal),
+            "compact entities falls back to returned count when total_matched is null");
+
         string malformedHelp = JsonSerializer.Serialize(new
         {
             status = "success",
@@ -263,5 +299,115 @@ internal static class OutputProtocolTests
         var delTool = registered.First(t => t.ProtocolTool.Name == "delete_entities");
         AssertEqual(true, delTool.ProtocolTool.Annotations?.DestructiveHint, "DI delete_entities exposes DestructiveHint=true");
         await Task.CompletedTask;
+    }
+
+    private static async Task TestGatewayHttpEnvelopesAndDocumentToolCodesAsync()
+    {
+        string? origUrl = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_URL");
+        string? origPort = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_PORT");
+        string? origToken = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN");
+
+        string hugeProxyBody = JsonSerializer.Serialize(new { error = "bad gateway", trace = new string('X', 5000) });
+        using var handler = new StubHttpMessageHandler(req =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            return path switch
+            {
+                "/proxy-404" => JsonResponse(HttpStatusCode.NotFound, "{\"detail\":\"Not Found\"}"),
+                "/proxy-502" => JsonResponse(HttpStatusCode.BadGateway, hugeProxyBody),
+                "/gateway-401" => JsonResponse(HttpStatusCode.Unauthorized, "{\"status\":\"error\",\"ok\":false,\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid token\"}}"),
+                "/gateway-partial" => JsonResponse(HttpStatusCode.BadRequest, "{\"status\":\"partial_error\",\"error\":{\"code\":\"batch_partial_error\",\"message\":\"Partial failure\"}}"),
+                _ => JsonResponse(HttpStatusCode.OK, "{\"status\":\"success\",\"ok\":true}"),
+            };
+        });
+        using var httpClient = new HttpClient(handler);
+        var client = new AutoCADGatewayClient(httpClient);
+
+        try
+        {
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", "http://127.0.0.1:5055/");
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", null);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", "tok-test");
+            client.InvalidateDiscoveryCache();
+
+            string raw404 = await client.GetContextAsync("proxy-404");
+            using (var doc404 = JsonDocument.Parse(raw404))
+            {
+                AssertEqual(false, doc404.RootElement.GetProperty("ok").GetBoolean(), "non-envelope 404 sets ok=false");
+                AssertEqual("http_error", doc404.RootElement.GetProperty("error").GetProperty("code").GetString(), "non-envelope 404 wraps with http_error");
+                AssertTrue(doc404.RootElement.GetProperty("error").GetProperty("detail").GetString()!.Contains("Not Found", StringComparison.Ordinal), "non-envelope 404 preserves detail");
+            }
+
+            CallToolResult adapted404 = McpResultAdapter.Adapt("get_layers", raw404, OutputFormat.Compact);
+            AssertEqual(true, adapted404.IsError, "adapted non-envelope 404 sets IsError=true");
+            AssertTrue(((TextContentBlock)adapted404.Content[0]).Text!.Contains("[http_error]", StringComparison.Ordinal), "adapted non-envelope 404 includes [http_error]");
+
+            string raw502 = await client.GetContextAsync("proxy-502");
+            using (var doc502 = JsonDocument.Parse(raw502))
+            {
+                AssertEqual(false, doc502.RootElement.GetProperty("ok").GetBoolean(), "non-envelope 502 sets ok=false");
+                AssertEqual("http_error", doc502.RootElement.GetProperty("error").GetProperty("code").GetString(), "non-envelope 502 wraps with http_error");
+                AssertEqual(4096, doc502.RootElement.GetProperty("error").GetProperty("detail").GetString()!.Length, "non-envelope 502 clips detail to 4096 chars");
+            }
+
+            CallToolResult adapted502 = McpResultAdapter.Adapt("get_layers", raw502, OutputFormat.Compact);
+            AssertEqual(true, adapted502.IsError, "adapted non-envelope 502 sets IsError=true");
+            AssertTrue(((TextContentBlock)adapted502.Content[0]).Text!.Contains("[http_error]", StringComparison.Ordinal), "adapted non-envelope 502 includes [http_error]");
+
+            string raw401 = await client.GetContextAsync("gateway-401");
+            CallToolResult adapted401 = McpResultAdapter.Adapt("get_layers", raw401, OutputFormat.Compact);
+            AssertEqual(true, adapted401.IsError, "standard 401 error envelope passes through with IsError=true");
+            AssertTrue(((TextContentBlock)adapted401.Content[0]).Text!.Contains("[unauthorized]", StringComparison.Ordinal), "standard 401 error preserves code");
+
+            string rawPartial = await client.GetContextAsync("gateway-partial");
+            CallToolResult adaptedPartial = McpResultAdapter.Adapt("execute_native_batch", rawPartial, OutputFormat.Compact);
+            AssertEqual(true, adaptedPartial.IsError, "partial_error 4xx envelope passes through with IsError=true");
+            AssertTrue(((TextContentBlock)adaptedPartial.Content[0]).Text!.Contains("[batch_partial_error]", StringComparison.Ordinal), "partial_error 4xx preserves code");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", origUrl);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", origPort);
+            Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", origToken);
+            client.InvalidateDiscoveryCache();
+        }
+
+        var docTools = new DocumentTools(new RecordingGatewayClient());
+
+        AssertErrorCode(await docTools.NewDrawing(@"C:\templates\wrong.dwg"), "invalid_path", "NewDrawing invalid template returns invalid_path");
+        AssertErrorCode(await docTools.OpenDrawing(@"C:\drawings\..\secret.dwg"), "invalid_path", "OpenDrawing traversal path returns invalid_path");
+        AssertErrorCode(await docTools.CloseDocument(saveAs: "/tmp/out.dwg"), "invalid_path", "CloseDocument POSIX saveAs returns invalid_path");
+        AssertErrorCode(await docTools.GetSystemVariable("_trustedpaths"), "forbidden", "GetSystemVariable blocked sysvar returns forbidden");
+        AssertErrorCode(await docTools.SetSystemVariable(".SECURELOAD", "0"), "forbidden", "SetSystemVariable blocked sysvar returns forbidden");
+        AssertErrorCode(await docTools.ActivateDocument("   "), "bad_argument", "ActivateDocument empty document preserves bad_argument");
+        AssertErrorCode(await docTools.GetSystemVariable(" "), "bad_argument", "GetSystemVariable empty name preserves bad_argument");
+        AssertErrorCode(await docTools.SetSystemVariable("", "1"), "bad_argument", "SetSystemVariable empty name preserves bad_argument");
+    }
+
+    private static void AssertErrorCode(string rawJson, string expectedCode, string message)
+    {
+        using var doc = JsonDocument.Parse(rawJson);
+        AssertEqual("error", doc.RootElement.GetProperty("status").GetString(), $"{message} (status)");
+        AssertEqual(false, doc.RootElement.GetProperty("ok").GetBoolean(), $"{message} (ok)");
+        AssertEqual(expectedCode, doc.RootElement.GetProperty("error").GetProperty("code").GetString(), message);
+    }
+
+    private static HttpResponseMessage JsonResponse(HttpStatusCode statusCode, string json) =>
+        new(statusCode)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json"),
+        };
+
+    private sealed class StubHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+
+        public StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(_responder(request));
     }
 }

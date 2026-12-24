@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -25,6 +28,9 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
 
     /// <summary>Timeout in milliseconds for heavy batch, document lifecycle, and PDF plotting operations.</summary>
     public const long HeavyOperationTimeoutMs = 60_000L;
+
+    /// <summary>Extra client-side wait headroom in milliseconds above Gateway deadlines so structured timeout responses arrive before clients abort.</summary>
+    public const long ClientHeadroomMs = 10_000L;
 
     private static readonly long DiscoveryCacheTtlTicks = Stopwatch.Frequency * 2L;
     private static readonly object CacheGate = new();
@@ -54,27 +60,42 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         }
     }
 
+    /// <summary>Normalized Gateway routes that receive <see cref="HeavyOperationTimeoutMs"/> by default.</summary>
+    public static IReadOnlySet<string> HeavyEndpoints { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "batch",
+        "plotting/layout",
+        "plotting/page-setup",
+        "plotting/title-block",
+        "plotting/pdf",
+        "documents/open",
+        "documents/new",
+        "documents/save",
+        "lisp/load",
+    };
+
     /// <summary>Computes the effective timeout in milliseconds for an HTTP method and Gateway route.</summary>
     public static long ResolveTimeoutMs(HttpMethod method, string endpoint, int? explicitTimeoutMs = null)
     {
         if (explicitTimeoutMs.HasValue)
         {
-            return Math.Max(DefaultWriteTimeoutMs, (long)explicitTimeoutMs.Value + 10_000L);
+            return Math.Max(DefaultWriteTimeoutMs + ClientHeadroomMs, (long)explicitTimeoutMs.Value + ClientHeadroomMs);
         }
 
         string ep = (endpoint ?? string.Empty).Trim('/').Split('?', 2)[0].ToLowerInvariant();
-        if (ep is "batch" or "plotting/layout" or "plotting/page-setup" or "plotting/title-block" or "plotting/pdf" or "documents/open" or "documents/new" or "documents/save" or "documents/purge-audit" or "lisp/load")
+        if (HeavyEndpoints.Contains(ep))
         {
-            return HeavyOperationTimeoutMs;
+            return HeavyOperationTimeoutMs + ClientHeadroomMs;
         }
 
-        return method == HttpMethod.Get ? FastReadTimeoutMs : DefaultWriteTimeoutMs;
+        return method == HttpMethod.Get ? FastReadTimeoutMs : DefaultWriteTimeoutMs + ClientHeadroomMs;
     }
 
     /// <summary>
     /// Resolves the active Gateway base URL and authentication token.
     /// Explicit environment variables take precedence over %LOCALAPPDATA%\AutoCAD.Gateway\instances discovery,
     /// matching by port when an explicit port or URL is provided without a token.
+    /// Throws <see cref="InvalidOperationException"/> when explicit settings are invalid or conflicting.
     /// </summary>
     public static (Uri BaseUri, string Token) ResolveEndpoint(string? instanceDirectory = null)
     {
@@ -82,28 +103,74 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         string? envPort = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_PORT");
         string? envToken = Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN");
 
+        int? parsedEnvPort = null;
+        if (!string.IsNullOrWhiteSpace(envPort))
+        {
+            string trimmedPort = envPort.Trim();
+            if (!int.TryParse(trimmedPort, NumberStyles.None, CultureInfo.InvariantCulture, out int candidatePort) ||
+                candidatePort is <= 0 or > 65535)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid AUTOCAD_GATEWAY_PORT value '{trimmedPort}'. Expected an integer between 1 and 65535.");
+            }
+
+            parsedEnvPort = candidatePort;
+        }
+
+        Uri? normalizedEnvUrl = null;
+        if (!string.IsNullOrWhiteSpace(envUrl))
+        {
+            if (!GatewayProtocol.TryNormalizeHttpUrl(envUrl, out Uri? candidateUrl) || candidateUrl is null)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid AUTOCAD_GATEWAY_URL value '{envUrl.Trim()}'. Expected an absolute loopback http:// or https:// URL.");
+            }
+
+            normalizedEnvUrl = candidateUrl;
+        }
+
         Uri? explicitUri = null;
         int? explicitPort = null;
 
-        if (!string.IsNullOrWhiteSpace(envPort) &&
-            int.TryParse(envPort.Trim(), out int parsedPort) &&
-            parsedPort is > 0 and <= 65535)
+        if (parsedEnvPort.HasValue && normalizedEnvUrl is not null)
         {
-            explicitPort = parsedPort;
-            explicitUri = new Uri($"http://127.0.0.1:{parsedPort}/", UriKind.Absolute);
+            if (normalizedEnvUrl.Port != parsedEnvPort.Value)
+            {
+                throw new InvalidOperationException(
+                    $"Conflicting Gateway configuration: AUTOCAD_GATEWAY_PORT ({parsedEnvPort.Value}) does not match AUTOCAD_GATEWAY_URL port ({normalizedEnvUrl.Port}).");
+            }
+
+            explicitUri = normalizedEnvUrl;
+            explicitPort = parsedEnvPort.Value;
         }
-        else if (GatewayProtocol.TryNormalizeHttpUrl(envUrl, out Uri? normalizedUrl) && normalizedUrl is not null)
+        else if (normalizedEnvUrl is not null)
         {
-            explicitUri = normalizedUrl;
-            explicitPort = normalizedUrl.Port;
+            explicitUri = normalizedEnvUrl;
+            explicitPort = normalizedEnvUrl.Port;
+        }
+        else if (parsedEnvPort.HasValue)
+        {
+            explicitPort = parsedEnvPort.Value;
+            explicitUri = new Uri($"http://127.0.0.1:{parsedEnvPort.Value}/", UriKind.Absolute);
+        }
+
+        string? explicitToken = null;
+        if (!string.IsNullOrWhiteSpace(envToken))
+        {
+            if (!GatewayProtocol.IsValidToken(envToken))
+            {
+                throw new InvalidOperationException(
+                    "Invalid AUTOCAD_GATEWAY_TOKEN value. Token must contain only printable ASCII characters (0x21-0x7E) without whitespace or control characters.");
+            }
+
+            explicitToken = envToken;
         }
 
         InstanceDescriptor? live = null;
-        if (explicitUri is null || string.IsNullOrWhiteSpace(envToken))
+        if (explicitUri is null || explicitToken is null)
         {
             live = explicitPort.HasValue
-                ? (InstanceDiscovery.FindLiveByPort(explicitPort.Value, instanceDirectory)
-                   ?? (explicitUri is null ? InstanceDiscovery.FindNewestLive(instanceDirectory) : null))
+                ? InstanceDiscovery.FindLiveByPort(explicitPort.Value, instanceDirectory)
                 : InstanceDiscovery.FindNewestLive(instanceDirectory);
         }
 
@@ -111,9 +178,7 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
             ? new Uri($"http://127.0.0.1:{live.Port}/", UriKind.Absolute)
             : new Uri($"http://127.0.0.1:{GatewayProtocol.DefaultPort}/", UriKind.Absolute));
 
-        string token = !string.IsNullOrWhiteSpace(envToken)
-            ? envToken.Trim()
-            : (live?.Token ?? string.Empty);
+        string token = explicitToken ?? (live?.Token ?? string.Empty);
 
         return (finalUri, token);
     }
@@ -219,7 +284,13 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
 
         if (!string.IsNullOrEmpty(token))
         {
-            request.Headers.TryAddWithoutValidation(GatewayProtocol.TokenHeader, token);
+            if (!GatewayProtocol.IsValidToken(token))
+            {
+                throw new InvalidOperationException(
+                    "Invalid Gateway authentication token. Token must contain only printable ASCII characters (0x21-0x7E) without whitespace or control characters.");
+            }
+
+            request.Headers.Add(GatewayProtocol.TokenHeader, token);
         }
 
         return request;
@@ -239,7 +310,18 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            var (baseUri, token) = GetCachedOrResolveEndpoint(forceRefresh: attempt > 0);
+            Uri baseUri;
+            string token;
+            try
+            {
+                (baseUri, token) = GetCachedOrResolveEndpoint(forceRefresh: attempt > 0);
+            }
+            catch (InvalidOperationException ex)
+            {
+                InvalidateDiscoveryCache();
+                return ErrorEnvelope("config_error", ex.Message);
+            }
+
             lastUri = baseUri;
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -248,7 +330,10 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
             try
             {
                 using HttpRequestMessage request = CreateRequest(method, baseUri, endpoint, token, jsonPayload);
-                using HttpResponseMessage response = await _httpClient.SendAsync(request, timeoutCts.Token);
+                using HttpResponseMessage response = await _httpClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    timeoutCts.Token);
 
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
@@ -259,10 +344,28 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                     }
                 }
 
-                string body = await response.Content.ReadAsStringAsync(timeoutCts.Token);
+                long? contentLength = response.Content.Headers.ContentLength;
+                if (contentLength.HasValue && contentLength.Value > GatewayProtocol.MaxBodyBytes)
+                {
+                    return ErrorEnvelope(
+                        "response_too_large",
+                        $"Gateway response exceeded maximum allowed size of {GatewayProtocol.MaxBodyBytes} bytes.");
+                }
+
+                string? body = await ReadBoundedResponseBodyAsync(
+                    response.Content,
+                    GatewayProtocol.MaxBodyBytes,
+                    timeoutCts.Token);
+                if (body is null)
+                {
+                    return ErrorEnvelope(
+                        "response_too_large",
+                        $"Gateway response exceeded maximum allowed size of {GatewayProtocol.MaxBodyBytes} bytes.");
+                }
+
                 if (!string.IsNullOrWhiteSpace(body))
                 {
-                    if (!response.IsSuccessStatusCode && !IsValidJsonObject(body))
+                    if (!response.IsSuccessStatusCode && !IsErrorEnvelopeJson(body))
                     {
                         string detail = body.Length <= 4096 ? body : body[..4096];
                         return ErrorEnvelope(
@@ -278,6 +381,16 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
                     "http_error",
                     $"Gateway returned HTTP {(int)response.StatusCode}.",
                     detail: $"status={(int)response.StatusCode}");
+            }
+            catch (InvalidOperationException ex)
+            {
+                InvalidateDiscoveryCache();
+                return ErrorEnvelope("config_error", ex.Message);
+            }
+            catch (FormatException ex)
+            {
+                InvalidateDiscoveryCache();
+                return ErrorEnvelope("config_error", ex.Message);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -310,12 +423,92 @@ public sealed class AutoCADGatewayClient : IAutoCADGatewayClient
         return ErrorEnvelope("gateway_unreachable", $"Failed to connect to AutoCAD Gateway at {lastUri}.");
     }
 
-    private static bool IsValidJsonObject(string raw)
+    private static async Task<string?> ReadBoundedResponseBodyAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(cancellationToken);
+        int initialCapacity = content.Headers.ContentLength is > 0 and <= int.MaxValue
+            ? (int)Math.Min(content.Headers.ContentLength.Value, maxBytes)
+            : 4096;
+
+        using var bufferStream = new MemoryStream(initialCapacity);
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(81920);
+        try
+        {
+            int totalRead = 0;
+            while (true)
+            {
+                int toRead = Math.Min(81920, (maxBytes - totalRead) + 1);
+                int read = await stream.ReadAsync(chunk.AsMemory(0, toRead), cancellationToken);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                if (read > maxBytes - totalRead)
+                {
+                    return null;
+                }
+
+                bufferStream.Write(chunk, 0, read);
+                totalRead += read;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+
+        if (bufferStream.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        Encoding encoding = ResolveResponseEncoding(content.Headers.ContentType?.CharSet);
+        bufferStream.Position = 0;
+        using var reader = new StreamReader(bufferStream, encoding, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+
+    private static Encoding ResolveResponseEncoding(string? charSet)
+    {
+        if (string.IsNullOrWhiteSpace(charSet))
+        {
+            return Encoding.UTF8;
+        }
+
+        try
+        {
+            return Encoding.GetEncoding(charSet.Trim().Trim('"'));
+        }
+        catch (ArgumentException)
+        {
+            return Encoding.UTF8;
+        }
+    }
+
+    private static bool IsErrorEnvelopeJson(string raw)
     {
         try
         {
             using var doc = JsonDocument.Parse(raw);
-            return doc.RootElement.ValueKind == JsonValueKind.Object;
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            JsonElement root = doc.RootElement;
+            if (root.TryGetProperty("ok", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.False)
+            {
+                return true;
+            }
+
+            return root.TryGetProperty("status", out JsonElement statusEl) &&
+                   statusEl.ValueKind == JsonValueKind.String &&
+                   (string.Equals(statusEl.GetString(), "error", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(statusEl.GetString(), "partial_error", StringComparison.OrdinalIgnoreCase));
         }
         catch (JsonException)
         {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Text.Json;
 
 namespace AutoCAD.Gateway.Contracts;
@@ -9,6 +10,9 @@ namespace AutoCAD.Gateway.Contracts;
 /// </summary>
 public static class PlottingPolicy
 {
+    /// <summary>Default local PDF plotter configuration used as the safe fallback.</summary>
+    public const string DefaultPlotDevice = "DWG To PDF.pc3";
+
     /// <summary>Standard ISO architectural sheet sizes supported for full-bleed PaperSpace page setups.</summary>
     public static readonly HashSet<string> ValidPaperSizes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -75,6 +79,108 @@ public static class PlottingPolicy
     }
 
     /// <summary>
+    /// Validates <paramref name="requestedDevice"/> with <see cref="SecurityPolicy.IsSafePlotDeviceName"/>
+    /// and matches it case-insensitively against <paramref name="installedDevices"/>.
+    /// Falls back to <see cref="DefaultPlotDevice"/> with a warning when unsafe or unavailable.
+    /// </summary>
+    /// <param name="requestedDevice">Requested or stored plot device name.</param>
+    /// <param name="installedDevices">Installed AutoCAD plotter names from <c>GetPlotDeviceList()</c>.</param>
+    /// <param name="resolvedDevice">Canonical installed plotter name, or <see cref="DefaultPlotDevice"/> on fallback.</param>
+    /// <param name="warning">Warning describing the fallback reason, or <c>null</c> when matched or no warning is needed.</param>
+    /// <returns><c>true</c> when an installed safe device matched; <c>false</c> when falling back to <see cref="DefaultPlotDevice"/>.</returns>
+    public static bool TryResolveInstalledPlotDevice(
+        string? requestedDevice,
+        IEnumerable<string?> installedDevices,
+        out string resolvedDevice,
+        out string? warning)
+    {
+        if (string.IsNullOrWhiteSpace(requestedDevice))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = null;
+            return false;
+        }
+
+        string trimmed = requestedDevice.Trim();
+        if (!SecurityPolicy.IsSafePlotDeviceName(trimmed))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = $"Plot device '{trimmed}' is not a permitted local plotter name; fell back to '{DefaultPlotDevice}'.";
+            return false;
+        }
+
+        if (string.Equals(trimmed, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = $"Plot device '{trimmed}' cannot be used for plotting; fell back to '{DefaultPlotDevice}'.";
+            return false;
+        }
+
+        foreach (string? candidate in installedDevices)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) &&
+                SecurityPolicy.IsSafePlotDeviceName(candidate) &&
+                string.Equals(candidate.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                resolvedDevice = candidate;
+                warning = null;
+                return true;
+            }
+        }
+
+        resolvedDevice = DefaultPlotDevice;
+        warning = string.Equals(trimmed, DefaultPlotDevice, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : $"Plot device '{trimmed}' was not found in installed plotters; fell back to '{DefaultPlotDevice}'.";
+        return false;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when <paramref name="deviceName"/> is an AutoCAD PDF <c>.pc3</c> plotter configuration
+    /// (for example <c>DWG To PDF.pc3</c> or <c>AutoCAD PDF (General Documentation).pc3</c>).
+    /// </summary>
+    public static bool IsPdfPlotDevice(string? deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName))
+        {
+            return false;
+        }
+
+        string trimmed = deviceName.Trim();
+        return trimmed.EndsWith(".pc3", StringComparison.OrdinalIgnoreCase) &&
+            trimmed.Contains("pdf", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="requestedDevice"/> to an installed AutoCAD PDF <c>.pc3</c> plotter configuration.
+    /// Falls back to <see cref="DefaultPlotDevice"/> with a warning when unset, unsafe, missing, or non-PDF
+    /// (for example a physical Windows printer inherited by a newly created layout).
+    /// </summary>
+    public static bool TryResolvePdfPlotDevice(
+        string? requestedDevice,
+        IEnumerable<string?> installedDevices,
+        out string resolvedDevice,
+        out string? warning)
+    {
+        if (!TryResolveInstalledPlotDevice(requestedDevice, installedDevices, out string candidate, out warning))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            return false;
+        }
+
+        if (!IsPdfPlotDevice(candidate))
+        {
+            resolvedDevice = DefaultPlotDevice;
+            warning = $"Plot device '{candidate}' is not a PDF plotter configuration; fell back to '{DefaultPlotDevice}' for PDF export.";
+            return false;
+        }
+
+        resolvedDevice = candidate;
+        warning = null;
+        return true;
+    }
+
+    /// <summary>
     /// Parses a MCP string argument for <c>view_direction</c> (preset name or JSON array <c>[dx, dy, dz]</c>).
     /// </summary>
     public static bool TryParseViewDirectionInput(
@@ -99,6 +205,12 @@ public static class PlottingPolicy
             }
 
             error = $"Unknown 'view_direction' preset '{trimmed}'. Expected: top, bottom, front, back, left, right, sw_iso, se_iso, ne_iso, nw_iso, or a [dx, dy, dz] array.";
+            return false;
+        }
+
+        if (Encoding.UTF8.GetByteCount(raw) > GatewayProtocol.MaxBodyBytes)
+        {
+            error = $"'view_direction' JSON input exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).";
             return false;
         }
 
@@ -198,6 +310,34 @@ public static class PlottingPolicy
         dy = vals[1];
         dz = vals[2];
         error = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Parses the optional <c>regen</c> boolean flag from a <c>create_viewport</c> JSON request object
+    /// (defaulting to <c>false</c> when omitted or <c>null</c>).
+    /// </summary>
+    public static bool TryParseViewportRegen(
+        JsonElement root,
+        out bool regen,
+        out string? error)
+    {
+        regen = false;
+        error = null;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("regen", out JsonElement prop) ||
+            prop.ValueKind == JsonValueKind.Null)
+        {
+            return true;
+        }
+
+        if (prop.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            error = "Parameter 'regen' must be a JSON boolean.";
+            return false;
+        }
+
+        regen = prop.GetBoolean();
         return true;
     }
 }

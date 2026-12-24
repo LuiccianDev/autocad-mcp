@@ -24,7 +24,7 @@ Connects AI coding agents (Antigravity, Claude Desktop, Cursor, VS Code) to a li
    ```text
    AI_START_SERVER
    ```
-   Available Gateway commands: `AI_START_SERVER`, `AI_STOP_SERVER`, `AI_SHOW_CONFIG`, `AI_SET_TOKEN`, `AI_GENERATE_TOKEN`, `AI_EDIT_GUARD`.
+   Available Gateway commands: `AI_START_SERVER`, `AI_STOP_SERVER`, `AI_SHOW_CONFIG`, `AI_SET_TOKEN`, `AI_GENERATE_TOKEN`, `AI_ALLOW_EDIT`, `AI_EDIT_GUARD`, `AI_RESTRICTED_MODE`.
 3. Optionally install as an Autodesk Autoloader `.bundle` (with SHA-256 verification) or uninstall cleanly:
    ```powershell
    .\scripts\install-bundle.ps1
@@ -144,8 +144,10 @@ Run tests locally:
 
 ```powershell
 dotnet run --project AutoCAD.Gateway.Tests -c Release
-uv run --directory AutoCAD.McpPython --all-extras pytest
+uv run --directory AutoCAD.McpPython --frozen --all-extras pytest
 ```
+
+CI runs both the Windows solution build/tests (`build-and-test`) and cross-runtime offline parity checks on Linux (`linux-offline-tests`).
 
 </details>
 

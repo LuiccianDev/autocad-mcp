@@ -26,9 +26,9 @@ public static class ViewportService
 
     /// <summary>
     /// Creates a native PaperSpace <see cref="Viewport"/> entity with optional 3D DCS target, direction,
-    /// visual style, shade plot, and immediate display regeneration.
+    /// visual style, shade plot, and optional display regeneration.
     /// </summary>
-    public static Task<string> CreateViewportAsync(string body)
+    public static async Task<string> CreateViewportAsync(string body)
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
         double width = DatabaseHelpers.GetRequiredFiniteDouble(root, "width");
@@ -57,14 +57,19 @@ public static class ViewportService
         bool locked = DatabaseHelpers.GetBoolOpt(root, "lock_viewport")
             ?? DatabaseHelpers.GetBoolOpt(root, "locked")
             ?? true;
+        if (!PlottingPolicy.TryParseViewportRegen(root, out bool regen, out string? regenErr))
+        {
+            throw new AcadGatewayException("bad_argument", regenErr ?? "Parameter 'regen' must be a JSON boolean.");
+        }
+
         string? layoutName = DatabaseHelpers.GetStringOpt(root, "layout_name");
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
-        return Acad.Write(ctx =>
+        (string json, bool isActiveDoc) = await Acad.Write(ctx =>
         {
-            bool isActiveDoc = ReferenceEquals(ctx.Doc, AcApp.DocumentManager.MdiActiveDocument);
-            if (isActiveDoc)
+            bool isActive = ReferenceEquals(ctx.Doc, AcApp.DocumentManager.MdiActiveDocument);
+            if (isActive)
             {
                 // Keep MAXACTVP >= 64 persistent for the drawing so newly activated PaperSpace viewports remain rendered and plottable.
                 int maxActVp = Convert.ToInt32(AcApp.GetSystemVariable("MAXACTVP"), CultureInfo.InvariantCulture);
@@ -120,12 +125,7 @@ public static class ViewportService
             vp.UpdateDisplay();
             vp.Locked = locked;
 
-            if (isActiveDoc)
-            {
-                ctx.Doc.Editor.Regen();
-            }
-
-            return JsonSerializer.Serialize(new
+            string payload = JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
@@ -142,7 +142,24 @@ public static class ViewportService
                 document = ctx.Doc.Name,
                 revision = ctx.Session.Revision,
             }, GatewayProtocol.WireJsonOptions);
-        }, requireIdle: true, expectedRevision: expectedRevision, documentName: documentName);
+
+            return (payload, isActive);
+        }, requireIdle: true, expectedRevision: expectedRevision, documentName: documentName).ConfigureAwait(false);
+
+        if (regen && isActiveDoc)
+        {
+            await Acad.RunOnDocumentAsync((doc, _) =>
+            {
+                if (ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument))
+                {
+                    doc.Editor.Regen();
+                }
+
+                return true;
+            }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName).ConfigureAwait(false);
+        }
+
+        return json;
     }
 
     private static ShadePlotType? ParseShadePlot(string? raw)

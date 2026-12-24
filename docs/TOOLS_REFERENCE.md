@@ -146,12 +146,12 @@ C# Class: `AutoCAD.McpServer.Tools.DocumentTools` | Python Module: `autocad_mcp.
 | Tool | Core | Gateway Route | Signature & Purpose |
 | :--- | :---: | :--- | :--- |
 | `list_documents` | Yes | `GET /documents` | `()` — List open AutoCAD MDI drawings with session IDs, revisions, and Edit Guard flags. |
-| `cancel_command` | No | `POST /session/cancel` | `()` — Send `Ctrl+C` cancellation and report updated command-line state. |
-| `allow_edit_document` | Yes | `POST /session/allow-edit` | `(document=None, allow=True)` — Authorize or revoke Edit Guard management on an open drawing. |
+| `cancel_command` | No | `POST /session/cancel` | `(document=None)` — Send `Ctrl+C` cancellation and report updated command-line state (returns immediately when already idle; protected by Edit Guard and Restricted Mode). |
+| `allow_edit_document` | Yes | `POST /session/allow-edit` | `(document=None, allow=True)` — Revoke Edit Guard management on an open drawing (`allow=False`). Passing `allow=True` over HTTP returns `403 edit_guard_console_only`; run `AI_ALLOW_EDIT` in AutoCAD to unlock. |
 | `new_drawing` | No | `POST /documents/new` | `(template=None)` — Create a new Gateway-managed drawing (optionally from a `.dwt` template). |
 | `open_drawing` | No | `POST /documents/open` | `(file_path, read_only=False)` — Open a local `.dwg` file without automatically bypassing Edit Guard. |
 | `activate_document` | Yes | `POST /documents/activate` | `(document)` — Switch active MDI drawing by path, unique filename, or session ID. |
-| `close_document` | No | `POST /documents/close` | `(document=None, save=False, discard_changes=False, save_as=None)` — Close drawing with explicit save/discard confirmation. |
+| `close_document` | No | `POST /documents/close` | `(document=None, save=False, discard_changes=False, save_as=None, overwrite=False)` — Close drawing with explicit save/discard confirmation and `overwrite=true` opt-in when replacing an existing `save_as` path. |
 | `get_system_variable` | No | `GET /sysvar` | `(name)` — Safely read non-security system variables (blocks `TRUSTEDPATHS`, `SECURELOAD`, `SAFEMODE`, etc.). |
 | `set_system_variable` | No | `POST /sysvar` | `(name, value, document=None)` — Set a non-security system variable under Edit Guard protection. |
 
@@ -178,10 +178,10 @@ C# Class: `AutoCAD.McpServer.Tools.PlottingTools` | Python Module: `autocad_mcp.
 | Tool | Core | Gateway Route | Signature & Purpose |
 | :--- | :---: | :--- | :--- |
 | `create_layout` | No | `POST /plotting/layout` | `(layout_name, clear_default_viewport=True, activate=True, expected_revision=None, document=None)` — Create a PaperSpace layout tab natively and optionally remove its default viewport. |
-| `configure_layout_page` | No | `POST /plotting/page-setup` | `(layout_name, paper_size='A1', plot_style='monochrome.ctb', orientation='landscape', plot_device='DWG To PDF.pc3', expected_revision=None, document=None)` — Configure ISO `A0`–`A4` page setup (`1:1 mm`, `PlotRotation`, CTB/STB). |
+| `configure_layout_page` | No | `POST /plotting/page-setup` | `(layout_name, paper_size='A1', plot_style='monochrome.ctb', orientation='landscape', plot_device='DWG To PDF.pc3', expected_revision=None, document=None)` — Configure ISO `A0`–`A4` page setup (`1:1 mm`, `PlotRotation`, CTB/STB) with `plot_device` allowlisted against installed plotters. |
 | `create_viewport` | Yes | `POST /plotting/viewport` | `(lower_x, lower_y, width, height, scale, center_model_x, center_model_y, center_model_z=0.0, view_direction=None, twist_angle=0.0, shade_plot=None, visual_style=None, lock_viewport=True, layer='0', layout_name=None, expected_revision=None, document=None)` — Create scaled PaperSpace viewport with optional 3D DCS camera controls. |
 | `insert_title_block` | No | `POST /plotting/title-block` | `(corner_x, corner_y, project_title='ENGINEERING PROJECT', drawing_name='GENERAL PLAN', sheet_code='L-01', scale_text='1:1000', author='ENGINEERING', date=None, layout_name=None, template='iso_standard', logo_path=None, layer='FORMAT_TITLEBLOCK', expected_revision=None, document=None)` — Draw parametric PaperSpace title block (`iso_standard`, `compact`, `detailed`) with optional raster logo. |
-| `export_pdf` | Yes | `POST /plotting/pdf` | `(layout_name, pdf_path, plot_style='monochrome.ctb', paper_size=None, orientation=None, expected_revision=None, document=None)` — Plot layout synchronously to PDF via `PlotEngine` (`BACKGROUNDPLOT=0`). |
+| `export_pdf` | Yes | `POST /plotting/pdf` | `(layout_name, pdf_path, plot_style='monochrome.ctb', paper_size=None, orientation=None, expected_revision=None, document=None, overwrite=False, create_directories=False)` — Plot layout synchronously to PDF via `PlotEngine` (`BACKGROUNDPLOT=0`), temporarily activating inactive layouts for validation, falling back to `DWG To PDF.pc3` with a warning on non-PDF printers, and enforcing `overwrite` / `create_directories` opt-ins. |
 
 **Legacy Aliases (2):** `configure_layout_sheet` -> `configure_layout_page`, `insert_parametric_titleblock` -> `insert_title_block`.
 
@@ -221,7 +221,7 @@ C# Class: `AutoCAD.McpServer.Tools.ExecutionTools` | Python Module: `autocad_mcp
 | `evaluate_lisp` | Yes | `POST /lisp/eval` | `(code, timeout_ms=15000)` — Evaluate AutoLISP synchronously and convert `ResultBuffer` output to JSON. |
 | `load_lisp_file` | No | `POST /lisp/load` | `(file_path, timeout_ms=60000)` — Validate and load an external `.lsp` file synchronously (up to `16 MiB`). |
 | `zoom_extents` | No | `POST /execute` | `()` — Run `_.ZOOM E` in AutoCAD. |
-| `save_drawing` | Yes | `POST /documents/save` | `(file_path=None, overwrite=False, dwg_version='current', bak_and_rename=True, create_directories=False, expected_revision=None, document=None)` — Save active or target drawing in place or via `Database.SaveAs` with overwrite protection. |
+| `save_drawing` | Yes | `POST /documents/save` | `(file_path=None, overwrite=False, dwg_version='current', bak_and_rename=True, create_directories=False, expected_revision=None, document=None)` — Save active or target drawing in place or via `Database.SaveAs` with explicit `overwrite` and `create_directories` opt-ins and Edit Guard enforcement. |
 | `regen_all` | No | `POST /session/regen` | `(document=None)` — Regenerate all viewports synchronously via native Gateway endpoint (moved from `autocad_measurement` in `v2.7.0`). |
 | `configure_drawing_units` | No | `POST /execute` | `()` — Configure metric meters (`INSUNITS=4`, `MEASUREMENT=1`, `LUNITS=2`, `LUPREC=3`). |
 

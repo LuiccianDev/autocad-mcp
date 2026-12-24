@@ -173,7 +173,7 @@ public sealed class RequestRouter
         add("POST", GatewayRoutes.LayersDelete, static async (_, ctx) => (200, await LayerService.DeleteAsync(ctx.Body)));
 
         add("GET", GatewayRoutes.Documents, static async (_, _) => (200, await DocumentControlService.ListDocumentsAsync()));
-        add("POST", GatewayRoutes.SessionCancel, static async (_, _) => (200, await DocumentControlService.CancelCommandAsync()));
+        add("POST", GatewayRoutes.SessionCancel, static async (_, ctx) => (200, await DocumentControlService.CancelCommandAsync(ctx.Body)));
         add("POST", GatewayRoutes.SessionAllowEdit, static async (_, ctx) => (200, await DocumentControlService.AllowEditDocumentAsync(ctx.Body)));
         add("POST", GatewayRoutes.SessionRegen, static async (_, ctx) => (200, await DocumentControlService.RegenAllAsync(ctx.Body)));
         add("POST", GatewayRoutes.DocumentsNew, static async (_, ctx) => (200, await DocumentControlService.NewDrawingAsync(ctx.Body)));
@@ -347,11 +347,23 @@ public sealed class RequestRouter
             return jsonBody;
         }
 
-        ReadOnlySpan<char> span = jsonBody.AsSpan().TrimEnd();
+        ReadOnlySpan<char> span = jsonBody.AsSpan().Trim();
         int closeIdx = span.Length - 1;
-        if (closeIdx < 1 || span[closeIdx] != '}')
+        if (closeIdx < 1 || span[0] != '{' || span[closeIdx] != '}')
         {
             return jsonBody;
+        }
+
+        // Fast path: skip full JsonDocument.Parse (which duplicates multi-megabyte payloads such as
+        // inline screenshots) when the envelope already includes top-level "ok" and lacks "duration_ms".
+        if (HasTopLevelOkProperty(span) && span.IndexOf("\"duration_ms\":", StringComparison.Ordinal) < 0)
+        {
+            double roundedFast = Math.Round(durationMs, 2);
+            return string.Concat(
+                span[..closeIdx],
+                ",\"duration_ms\":",
+                roundedFast.ToString(CultureInfo.InvariantCulture),
+                "}");
         }
 
         try
@@ -397,6 +409,21 @@ public sealed class RequestRouter
         }
     }
 
+    private static bool HasTopLevelOkProperty(ReadOnlySpan<char> jsonObject)
+    {
+        // Inspect the top-level prefix up to the first nested object/array opener.
+        int limit = Math.Min(jsonObject.Length, 160);
+        ReadOnlySpan<char> prefix = jsonObject[1..limit];
+        int nestedIdx = prefix.IndexOfAny('{', '[');
+        if (nestedIdx >= 0)
+        {
+            prefix = prefix[..nestedIdx];
+        }
+
+        return prefix.Contains("\"ok\":true", StringComparison.Ordinal) ||
+            prefix.Contains("\"ok\":false", StringComparison.Ordinal);
+    }
+
     private async Task<(int StatusCode, string ResponseBody)> HandleExecuteAsync(string body)
     {
         if (DocumentSessionManager.RestrictedExecutionEnabled)
@@ -404,7 +431,7 @@ public sealed class RequestRouter
             return ErrorResult(
                 403,
                 "restricted_mode",
-                "Raw CLI execution (/execute) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.");
+                "Raw CLI execution (/execute) is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.");
         }
 
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
@@ -420,10 +447,26 @@ public sealed class RequestRouter
             return ErrorResult(400, "bad_argument", "'command' cannot contain NUL characters.");
         }
 
+        if (command.Length > SecurityPolicy.MaxExecuteCommandLength)
+        {
+            return ErrorResult(
+                400,
+                "bad_argument",
+                $"'command' length ({command.Length}) exceeds maximum allowed ({SecurityPolicy.MaxExecuteCommandLength} characters).");
+        }
+
+        if (SecurityPolicy.IsBlockedExecuteCommand(command))
+        {
+            return ErrorResult(
+                403,
+                "blocked_command",
+                "Gateway control commands (AI_*) cannot be executed over HTTP /execute.");
+        }
+
         await Acad.RunOnDocumentAsync((doc, session) =>
         {
             Acad.ValidateWritable(doc, session, requireIdle: false);
-            _dispatcher.EnqueueCommand(doc, command);
+            _dispatcher.DispatchCommand(doc, command);
             return true;
         }).ConfigureAwait(false);
 
@@ -435,7 +478,7 @@ public sealed class RequestRouter
         ExecuteLispRequestAsync(
             body,
             "/lisp/eval",
-            "Unrestricted AutoLISP evaluation (/lisp/eval) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.",
+            "Unrestricted AutoLISP evaluation (/lisp/eval) is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.",
             GatewayProtocol.DefaultLispTimeoutMs,
             static (root, timeoutMs) =>
             {
@@ -453,7 +496,7 @@ public sealed class RequestRouter
         ExecuteLispRequestAsync(
             body,
             "/lisp/load",
-            "External AutoLISP loading (/lisp/load) is disabled while AUTOCAD_GATEWAY_RESTRICTED_MODE=1 is active.",
+            "External AutoLISP loading (/lisp/load) is disabled while Restricted Mode is active. Run AI_RESTRICTED_MODE in AutoCAD or set AUTOCAD_GATEWAY_RESTRICTED_MODE=0 to enable.",
             GatewayProtocol.DefaultLispLoadTimeoutMs,
             static (root, timeoutMs) =>
             {
