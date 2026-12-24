@@ -17,8 +17,12 @@ Before attempting any CAD operations, the agent **MUST** verify communication wi
    - If it fails, verify that `AutoCAD.Gateway.dll` is loaded in AutoCAD via `NETLOAD` (or Autoloader `.bundle`) and started via `AI_START_SERVER`.
 2. **Inspect Drawing Context:** Call `get_drawing_info` to retrieve:
    - Drawing filename, DWG file path, read-only status, and configured drawing units.
-3. **Edit Guard Authorization (Existing DWGs):**
-   - If a write operation returns `403 edit_guard` on a pre-existing drawing, ask before modifying existing client files or call `allow_edit_document` (or create a fresh drawing with `new_drawing` / toggle via `AI_EDIT_GUARD`).
+3. **Edit Guard & Restricted Mode Authorization:**
+   - **Edit Guard** and **Restricted Mode** are both enabled by default.
+   - If a write operation returns `403 edit_guard` on a pre-existing drawing, ask the user to run `AI_ALLOW_EDIT` in the local AutoCAD console (HTTP `allow_edit_document(allow=true)` is blocked with `403 edit_guard_console_only`; `allow=false` revokes permission), or create a fresh Gateway-managed drawing with `new_drawing`.
+   - Raw CLI/AutoLISP endpoints (`/execute`, `/lisp/eval`, `/lisp/load`) and `create_directories=true` on save/PDF export return `403 restricted_mode` by default. Prefer native transactional MCP tools; only ask the user to toggle `AI_RESTRICTED_MODE` in the AutoCAD console (or set `AUTOCAD_GATEWAY_RESTRICTED_MODE=0`) when raw execution is required.
+   - `set_system_variable` enforces a 42-entry security denylist, rejects UNC/control-character string values, and allows only drawing-scoped drafting variables while Restricted Mode is active.
+   - File-writing operations (`save_drawing`, `export_pdf`, `define_block`, `close_document`) default to `overwrite=false` and `create_directories=false`; pass explicit opt-in flags only with user approval.
 4. **Enforce Metric Standards (MANDATORY):**
    - Call `configure_drawing_units` (`execute_command` is available when using custom unit scripts, or `configure_drawing_units` directly in `granular`/`compound`) at the start of any drawing session.
    - Ensures `INSUNITS = 4` (Meters), `MEASUREMENT = 1` (Metric ISO), `LUNITS = 2` (Decimal), `LUPREC = 3` (Millimeter precision).
@@ -28,11 +32,14 @@ Before attempting any CAD operations, the agent **MUST** verify communication wi
 
 The MCP server exposes the same underlying Gateway capabilities across three modes:
 
-- **`granular` (default, 89 tools):** Calls canonical tool names directly (75 canonical + 14 legacy aliases).
+- **`granular` (default, 90 tools):** Calls canonical tool names directly (76 canonical + 14 legacy aliases).
 - **`compound` (10 domain routers):** Calls `autocad_context`, `autocad_entities`, `autocad_drafting`, `autocad_drawing`, `autocad_layers`, `autocad_documents`, `autocad_measurement`, `autocad_plotting`, `autocad_civil3d`, or `autocad_execution`. Inspect schemas in 2 steps when needed:
   1. `autocad_<domain>(action="help")` or `autocad_<domain>(action="help", params={"action": "<name>"})`.
   2. `autocad_<domain>(action="<name>", params={...})`.
+  (Note: `regen_all` belongs to `autocad_execution` in `compound` mode.)
 - **`core` (28 tools):** Minimal direct set with zero aliases (always use canonical names such as `ping_gateway`, `capture_screenshot`, `sample_longitudinal_profile`, `allow_edit_document`).
+
+Output formatting is controlled by `AUTOCAD_MCP_OUTPUT_FORMAT`: `compact` (default, token-reduced summaries + full `structuredContent`) or `json` (raw JSON text). All tools advertise conservative MCP `ToolAnnotations` (`capture_screenshot` and `autocad_context` are `openWorldHint=true, readOnlyHint=false`; in-place overwriters such as `modify_entity`, `set_block_attributes`, `set_layer_state`, `configure_layout_page`, and `cancel_command` are `destructiveHint=true`).
 
 ---
 
