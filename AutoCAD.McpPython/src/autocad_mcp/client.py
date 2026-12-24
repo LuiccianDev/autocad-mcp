@@ -450,7 +450,7 @@ def discover_live_instance(
     start_time_probe = (
         process_start_time_fn
         if process_start_time_fn is not None
-        else (_get_process_start_time_utc if pid_alive_fn is None else None)
+        else (_get_process_start_time_utc if check_pid_reuse else None)
     )
     candidates: list[tuple[datetime, dict[str, Any]]] = []
     seen_paths: set[Path] = set()
