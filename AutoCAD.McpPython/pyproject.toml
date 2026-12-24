@@ -7,10 +7,10 @@ requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 license-files = ["LICENSE"]
 authors = [
-    { name = "Luiccian", email = "luicciandev@gmail.com" }
+    { name = "Luiccian"}
 ]
 maintainers = [
-    { name = "LuiccianDev", email = "luicciandev@gmail.com" }
+    { name = "LuiccianDev"}
 ]
 keywords = ["mcp", "autocad", "civil3d", "ai-agents", "model-context-protocol", "cad-automation"]
 classifiers = [
