@@ -80,17 +80,14 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
     if sys.platform == "win32" and _kernel32 is not None:
-        handle = _kernel32.OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, False, pid
-        )
+        # Use PROCESS_QUERY_LIMITED_INFORMATION alone (without PROCESS_SYNCHRONIZE) so same-user
+        # Medium-IL clients can still probe elevated High-IL AutoCAD processes on Windows.
+        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             err = ctypes.get_last_error()
             # ERROR_ACCESS_DENIED (5) proves the process exists under another privilege level.
             return err == 5
         try:
-            wait = _kernel32.WaitForSingleObject(handle, 0)
-            if wait == WAIT_TIMEOUT:
-                return True
             exit_code = wintypes.DWORD(0)
             if _kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return exit_code.value == STILL_ACTIVE
@@ -221,65 +218,6 @@ def _parse_started_utc(raw: Any, fallback_mtime: float) -> datetime:
     if parsed is not None:
         return parsed
     return datetime.fromtimestamp(fallback_mtime, tz=timezone.utc)
-
-
-def _get_process_start_time_utc(pid: int) -> datetime | None:
-    """Return the live process start time in UTC when supported by the OS, else None."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return None
-
-    if sys.platform == "win32" and _kernel32 is not None and _FILETIME is not None:
-        handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return None
-        try:
-            creation = _FILETIME()
-            exit_t = _FILETIME()
-            kernel_t = _FILETIME()
-            user_t = _FILETIME()
-            if not _kernel32.GetProcessTimes(
-                handle,
-                ctypes.byref(creation),
-                ctypes.byref(exit_t),
-                ctypes.byref(kernel_t),
-                ctypes.byref(user_t),
-            ):
-                return None
-            ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
-            unix_seconds = (ticks - _WINDOWS_EPOCH_OFFSET_TICKS) / 10_000_000
-            return datetime.fromtimestamp(unix_seconds, tz=timezone.utc)
-        except (OSError, OverflowError, ValueError):
-            return None
-        finally:
-            _kernel32.CloseHandle(handle)
-
-    if sys.platform.startswith("linux"):
-        try:
-            clk_tck = os.sysconf("SC_CLK_TCK")
-            if clk_tck <= 0:
-                return None
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as stat_fh:
-                stat_text = stat_fh.read()
-            rparen = stat_text.rfind(")")
-            if rparen == -1:
-                return None
-            fields = stat_text[rparen + 2 :].split()
-            if len(fields) <= 19:
-                return None
-            start_ticks = int(fields[19])
-            btime: int | None = None
-            with open("/proc/stat", "r", encoding="utf-8") as proc_stat_fh:
-                for line in proc_stat_fh:
-                    if line.startswith("btime "):
-                        btime = int(line.split()[1])
-                        break
-            if btime is None:
-                return None
-            return datetime.fromtimestamp(btime + (start_ticks / clk_tck), tz=timezone.utc)
-        except (OSError, ValueError, OverflowError):
-            return None
-
-    return None
 
 
 def _is_stale_reused_pid(pid: int, descriptor_started_utc: datetime) -> bool:
@@ -499,9 +437,10 @@ def discover_live_instance(
             continue
 
         parsed_started = _try_parse_started_utc(data.get("started_utc"))
-        if check_pid_reuse and parsed_started is not None and _is_stale_reused_pid(pid, parsed_started):
+        if parsed_started is None:
             continue
-        if start_time_probe is not None and parsed_started is not None:
+
+        if start_time_probe is not None:
             proc_start = start_time_probe(pid)
             if proc_start is not None:
                 if proc_start.tzinfo is None:
@@ -511,8 +450,7 @@ def discover_live_instance(
                 if proc_start > parsed_started + _STALE_PID_GRACE:
                     continue
 
-        started = parsed_started if parsed_started is not None else datetime.fromtimestamp(mtime, tz=timezone.utc)
-        candidates.append((started, data))
+        candidates.append((parsed_started, data))
 
     if dead_pid_cache is not None:
         stale_keys = [cached_path for cached_path in dead_pid_cache if cached_path not in seen_paths]
@@ -671,14 +609,6 @@ class AutoCADGatewayClient:
         if method.upper() == "GET":
             return min(self.timeout, self.FAST_READ_TIMEOUT)
         return max(self.timeout, self.DEFAULT_WRITE_TIMEOUT) + self.CLIENT_HEADROOM_SEC
-
-    @staticmethod
-    def _build_env_cache_key() -> tuple[str | None, str | None, str | None]:
-        return (
-            os.getenv("AUTOCAD_GATEWAY_URL"),
-            os.getenv("AUTOCAD_GATEWAY_PORT"),
-            os.getenv("AUTOCAD_GATEWAY_TOKEN"),
-        )
 
     def _explicit_url_and_port(self) -> tuple[str | None, int | None]:
         if self._arg_base_url is not None or self._arg_port is not None:

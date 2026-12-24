@@ -662,7 +662,8 @@ internal static class ToolModeTests
                     if (modeValue == "compound")
                     {
                         var ctxTool = tools.First(t => t.GetProperty("name").GetString() == "autocad_context");
-                        AssertTrue(ctxTool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), "STDIO tools/list exposes readOnlyHint=true for autocad_context");
+                        AssertTrue(!ctxTool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), "STDIO tools/list exposes readOnlyHint=false for autocad_context");
+                        AssertTrue(ctxTool.GetProperty("annotations").GetProperty("openWorldHint").GetBoolean(), "STDIO tools/list exposes openWorldHint=true for autocad_context");
                     }
                 }
 

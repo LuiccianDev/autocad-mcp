@@ -379,7 +379,7 @@ public static class EntityService
         }
     }
 
-    private static int CountOperationVertices(JsonElement opSpec)
+    internal static int CountOperationVertices(JsonElement opSpec)
     {
         if (opSpec.ValueKind != JsonValueKind.Object)
         {

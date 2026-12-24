@@ -56,6 +56,21 @@ public static class BlockService
             throw new AcadGatewayException("bad_argument", $"'operations' must be an array of 1..{SecurityPolicy.MaxBatchOperations} objects.");
         }
 
+        if (hasOps)
+        {
+            long cumulativeVertices = 0;
+            foreach (JsonElement opSpec in opsEl.EnumerateArray())
+            {
+                cumulativeVertices += EntityService.CountOperationVertices(opSpec);
+                if (cumulativeVertices > SecurityPolicy.MaxGeometryVertices)
+                {
+                    throw new AcadGatewayException(
+                        "bad_argument",
+                        $"Block definition operations exceeded cumulative vertex budget of {SecurityPolicy.MaxGeometryVertices} vertices.");
+                }
+            }
+        }
+
         if (root.TryGetProperty("attributes", out JsonElement preAttrsEl) && preAttrsEl.ValueKind != JsonValueKind.Null)
         {
             if (preAttrsEl.ValueKind != JsonValueKind.Array)
@@ -177,6 +192,8 @@ public static class BlockService
                 {
                     AppendAttributeDefinitions(btr, ctx.Db, ctx.Tr, attrsEl);
                 }
+
+                ValidateBlockExpansionBudget(bt, ctx.Tr, btr, SecurityPolicy.MaxBlockNestingDepth, SecurityPolicy.MaxExplodedEntities);
 
                 return JsonSerializer.Serialize(new
                 {
@@ -639,5 +656,81 @@ public static class BlockService
                 () => new AttributeDefinition(pos, defVal, tag, prompt, db.Textstyle),
                 attDef => attDef.Height = height);
         }
+    }
+
+    private static void ValidateBlockExpansionBudget(
+        BlockTable bt,
+        Transaction tr,
+        BlockTableRecord rootBtr,
+        int maxDepth,
+        int maxExpandedEntities)
+    {
+        var memo = new Dictionary<ObjectId, long>();
+        var visiting = new HashSet<ObjectId>();
+
+        long CountExpanded(BlockTableRecord current, int depth)
+        {
+            if (depth > maxDepth)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"Block nesting depth exceeded maximum allowed limit of {maxDepth}.");
+            }
+
+            if (memo.TryGetValue(current.ObjectId, out long cached))
+            {
+                return cached;
+            }
+
+            if (!visiting.Add(current.ObjectId))
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"Circular block reference detected involving '{current.Name}'.");
+            }
+
+            try
+            {
+                long total = 0;
+                foreach (ObjectId id in current)
+                {
+                    if (id.IsNull || id.IsErased)
+                    {
+                        continue;
+                    }
+
+                    total++;
+                    if (total > maxExpandedEntities)
+                    {
+                        throw new AcadGatewayException(
+                            "bad_argument",
+                            $"Block definition expansion exceeded maximum allowed limit of {maxExpandedEntities} entities.");
+                    }
+
+                    if (tr.GetObject(id, OpenMode.ForRead, false) is BlockReference br &&
+                        !br.BlockTableRecord.IsNull &&
+                        tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is BlockTableRecord childBtr)
+                    {
+                        total += CountExpanded(childBtr, depth + 1);
+                        if (total > maxExpandedEntities)
+                        {
+                            throw new AcadGatewayException(
+                                "bad_argument",
+                                $"Block definition expansion exceeded maximum allowed limit of {maxExpandedEntities} entities.");
+                        }
+                    }
+                }
+
+                memo[current.ObjectId] = total;
+                return total;
+            }
+            finally
+            {
+                visiting.Remove(current.ObjectId);
+            }
+        }
+
+        _ = CountExpanded(rootBtr, 0);
+        _ = bt;
     }
 }

@@ -65,12 +65,6 @@ public static class TitleBlockBuilder
                 throw new AcadGatewayException("invalid_path", logoErr ?? "Invalid logo image path.");
             }
 
-            DatabaseHelpers.EnsureNoReparsePoints(validatedLogo);
-            if (!File.Exists(validatedLogo))
-            {
-                throw new AcadGatewayException("not_found", $"Logo image file not found: '{validatedLogo}'.");
-            }
-
             normLogoPath = validatedLogo;
         }
 
@@ -95,6 +89,10 @@ public static class TitleBlockBuilder
             if (!string.IsNullOrWhiteSpace(normLogoPath))
             {
                 DatabaseHelpers.EnsureNoReparsePoints(normLogoPath);
+                if (!File.Exists(normLogoPath))
+                {
+                    throw new AcadGatewayException("not_found", $"Logo image file not found: '{normLogoPath}'.");
+                }
             }
 
             ObjectId layerId = DatabaseHelpers.EnsureLayer(ctx.Db, ctx.Tr, layerName);

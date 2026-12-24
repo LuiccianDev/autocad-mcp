@@ -197,8 +197,57 @@ public static class DocumentSessionManager
         }
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(string lpszShortPath, System.Text.StringBuilder lpszLongPath, uint cchBuffer);
+
+    private static string CanonicalizePathForMatch(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return path;
+        }
+
+        string candidate = path;
+        try
+        {
+            if (Path.IsPathFullyQualified(candidate))
+            {
+                candidate = Path.GetFullPath(candidate);
+            }
+        }
+        catch
+        {
+            return path;
+        }
+
+        if (OperatingSystem.IsWindows() && Path.IsPathFullyQualified(candidate))
+        {
+            try
+            {
+                var buffer = new System.Text.StringBuilder(Math.Max(260, candidate.Length + 64));
+                uint len = GetLongPathNameW(candidate, buffer, (uint)buffer.Capacity);
+                if (len > buffer.Capacity)
+                {
+                    buffer.Capacity = (int)len + 1;
+                    len = GetLongPathNameW(candidate, buffer, (uint)buffer.Capacity);
+                }
+
+                if (len > 0 && len < buffer.Capacity)
+                {
+                    return buffer.ToString();
+                }
+            }
+            catch
+            {
+                // Fall back to lexical full path.
+            }
+        }
+
+        return candidate;
+    }
+
     /// <summary>
-    /// Finds an open document matching <paramref name="nameOrPath"/> by exact full path first,
+    /// Finds an open document matching <paramref name="nameOrPath"/> by exact or canonicalized full path first,
     /// then unique basename (throwing <c>ambiguous_document</c> on collision), then session ID.
     /// </summary>
     public static Document? FindOpenDocument(string? nameOrPath)
@@ -209,11 +258,13 @@ public static class DocumentSessionManager
         }
 
         string needle = nameOrPath.Trim();
+        string canonicalNeedle = CanonicalizePathForMatch(needle);
         var basenameMatches = new List<Document>();
 
         foreach (Document doc in AcApp.DocumentManager)
         {
-            if (string.Equals(doc.Name, needle, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(doc.Name, needle, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(CanonicalizePathForMatch(doc.Name), canonicalNeedle, StringComparison.OrdinalIgnoreCase))
             {
                 return doc;
             }

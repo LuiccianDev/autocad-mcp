@@ -75,9 +75,10 @@ def test_annotation_policy_parity_and_dynamic_compound() -> None:
     assert resolve_tool_annotations("save_drawing").openWorldHint is True
 
     ctx_ann = resolve_compound_annotations("context", catalog)
-    assert ctx_ann.readOnlyHint is True
+    assert ctx_ann.readOnlyHint is False
     assert ctx_ann.destructiveHint is False
-    assert ctx_ann.idempotentHint is True
+    assert ctx_ann.idempotentHint is False
+    assert ctx_ann.openWorldHint is True
 
     meas_ann = resolve_compound_annotations("measurement", catalog)
     assert meas_ann.readOnlyHint is False
@@ -104,7 +105,8 @@ async def test_mcp_result_is_error_image_content_and_real_gateway_schemas(
 
     compound = srv.create_mcp_server(ToolMode.COMPOUND, OutputFormat.COMPACT)
     compound_by_name = {t.name: t for t in await compound.list_tools()}
-    assert compound_by_name["autocad_context"].annotations.readOnlyHint is True
+    assert compound_by_name["autocad_context"].annotations.readOnlyHint is False
+    assert compound_by_name["autocad_context"].annotations.openWorldHint is True
     assert compound_by_name["autocad_execution"].annotations.destructiveHint is True
     assert compound_by_name["autocad_measurement"].annotations.destructiveHint is True
     assert compound_by_name["autocad_plotting"].annotations.destructiveHint is True

@@ -27,7 +27,6 @@ public static class ToolAnnotationPolicy
         "get_drawing_extents",
         "get_selection_count",
         "list_blocks",
-        "capture_screenshot",
         "get_gateway_tools",
         "get_gateway_guide",
         // entities
@@ -76,10 +75,16 @@ public static class ToolAnnotationPolicy
         "configure_drawing_units",
         "define_block",
         "transform_entities",
+        "modify_entity",
+        "set_block_attributes",
+        "set_layer_state",
+        "configure_layout_page",
+        "cancel_command",
     };
 
     private static readonly HashSet<string> OpenWorldTools = new(StringComparer.Ordinal)
     {
+        "capture_screenshot",
         "new_drawing",
         "open_drawing",
         "save_drawing",

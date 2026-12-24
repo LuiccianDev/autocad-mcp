@@ -20,6 +20,12 @@ public static class SecurityPolicy
     /// <summary>Maximum page size allowed per paginated entity query.</summary>
     public const int MaxQueryLimit = 500;
 
+    /// <summary>Maximum number of items permitted in <c>types</c> or <c>layers</c> query filter arrays.</summary>
+    public const int MaxQueryFilterItems = 256;
+
+    /// <summary>Maximum nesting depth allowed when defining blocks referencing other blocks.</summary>
+    public const int MaxBlockNestingDepth = 8;
+
     /// <summary>Maximum table rows permitted by <c>/drafting/table</c>.</summary>
     public const int MaxTableRows = 200;
 

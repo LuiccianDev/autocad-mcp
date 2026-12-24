@@ -325,9 +325,20 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
         public int Bottom;
     }
 
+    private static readonly System.Threading.SemaphoreSlim ScreenshotGate = new(1, 1);
+
     /// <inheritdoc/>
     public async Task<string> CaptureScreenshotAsync(bool inline = false)
     {
+        if (!ScreenshotGate.Wait(0))
+        {
+            throw new AcadGatewayException(
+                "busy",
+                "Another screenshot capture is already in progress. Retry shortly.");
+        }
+
+        try
+        {
         (Bitmap bitmap, int width, int height) = await Acad.RunOnDocumentAsync((doc, _) =>
         {
             IntPtr hwnd = Autodesk.AutoCAD.ApplicationServices.Application.MainWindow?.Handle ?? IntPtr.Zero;
@@ -409,6 +420,11 @@ public sealed class AutoCADContextReader : IAutoCADContextReader
             PruneOldScreenshots(outputDir, fullPath, MaxRetainedScreenshots);
             return json;
         }).ConfigureAwait(false);
+        }
+        finally
+        {
+            ScreenshotGate.Release();
+        }
     }
 
     private static void PruneOldScreenshots(string outputDir, string newestPath, int maxRetained)

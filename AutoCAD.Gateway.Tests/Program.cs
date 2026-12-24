@@ -1271,6 +1271,16 @@ internal static class Program
             AssertEqual(currentPid, discovered!.Pid, "Malformed token descriptors skipped");
             AssertEqual("valid-live-token", discovered.Token, "Valid token returned");
 
+            // Descriptor missing started_utc is rejected to prevent bypassing PID-reuse checks
+            string noStartedDir = Path.Combine(tempDir, "no_started");
+            Directory.CreateDirectory(noStartedDir);
+            File.WriteAllText(
+                Path.Combine(noStartedDir, $"{currentPid}.json"),
+                $"{{\"pid\":{currentPid},\"port\":5141,\"token\":\"valid-no-started\"}}",
+                Encoding.UTF8);
+            AssertTrue(InstanceDiscovery.FindNewestLive(noStartedDir, pid => pid == currentPid) is null,
+                "Descriptor without started_utc is rejected");
+
             // 3. AutoCADGatewayClient.ResolveEndpoint behavior
             Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_URL", null);
             Environment.SetEnvironmentVariable("AUTOCAD_GATEWAY_PORT", null);

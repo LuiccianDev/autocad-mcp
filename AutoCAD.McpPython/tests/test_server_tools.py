@@ -1299,7 +1299,7 @@ def test_discover_live_instance_stale_reused_pid_and_fallbacks(tmp_path):
     assert found_custom_alive is not None
     assert found_custom_alive["pid"] == 200
 
-    # Descriptor without started_utc uses mtime for sorting and does not trigger stale-PID check.
+    # Descriptor without valid started_utc is rejected so PID reuse checks cannot be bypassed.
     no_started_dir = tmp_path / "no_started"
     no_started_dir.mkdir()
     (no_started_dir / "400.json").write_text(
@@ -1312,8 +1312,7 @@ def test_discover_live_instance_stale_reused_pid_and_fallbacks(tmp_path):
         pid_alive_fn=lambda pid: pid == 400,
         process_start_time_fn=lambda pid: called_start_check.append(pid) or datetime(2099, 1, 1, tzinfo=timezone.utc),
     )
-    assert found_no_started is not None
-    assert found_no_started["pid"] == 400
+    assert found_no_started is None
     assert called_start_check == []
 
 

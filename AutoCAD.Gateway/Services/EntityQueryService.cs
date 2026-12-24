@@ -78,6 +78,8 @@ public static class EntityQueryService
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var matchedItems = new List<object>();
             int totalMatched = 0;
+            int scannedCount = 0;
+            bool truncated = false;
             bool stopScanning = false;
 
             foreach (var (btrName, spaceLabel) in spacesToScan)
@@ -90,6 +92,15 @@ public static class EntityQueryService
                 var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[btrName], OpenMode.ForRead);
                 foreach (ObjectId id in btr)
                 {
+                    if (scannedCount >= SecurityPolicy.MaxContextEntitiesScan)
+                    {
+                        truncated = true;
+                        stopScanning = true;
+                        break;
+                    }
+
+                    scannedCount++;
+
                     if (id.IsNull || id.IsErased)
                     {
                         continue;
@@ -181,8 +192,8 @@ public static class EntityQueryService
                 }
             }
 
-            bool hasMore = stopScanning || offset + matchedItems.Count < totalMatched;
-            string? nextCursor = hasMore
+            bool hasMore = truncated || stopScanning || offset + matchedItems.Count < totalMatched;
+            string? nextCursor = !truncated && hasMore
                 ? CursorCodec.Create(ctx.Session.Id, ctx.Session.Revision, offset + matchedItems.Count, fingerprint)
                 : null;
 
@@ -194,7 +205,8 @@ public static class EntityQueryService
                 revision = ctx.Session.Revision,
                 offset,
                 count = matchedItems.Count,
-                total_matched = includeTotal ? (int?)totalMatched : null,
+                total_matched = includeTotal && !truncated ? (int?)totalMatched : null,
+                truncated,
                 has_more = hasMore,
                 next_cursor = nextCursor,
                 entities = matchedItems,
@@ -259,6 +271,13 @@ public static class EntityQueryService
         if (el.ValueKind != JsonValueKind.Array)
         {
             throw new AcadGatewayException("bad_argument", $"Filter '{key}' must be an array of strings.");
+        }
+
+        if (el.GetArrayLength() > SecurityPolicy.MaxQueryFilterItems)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"Filter '{key}' cannot exceed {SecurityPolicy.MaxQueryFilterItems} items.");
         }
 
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -469,7 +488,7 @@ public static class EntityQueryService
         return attrs;
     }
 
-    private static double Round4(double v) => double.IsFinite(v) ? Math.Round(v, 4) : v;
+    private static double Round4(double v) => double.IsFinite(v) ? Math.Round(v, 4) : 0.0;
 
     private static double[] Pt3(Autodesk.AutoCAD.Geometry.Point3d p) => [Round4(p.X), Round4(p.Y), Round4(p.Z)];
 }

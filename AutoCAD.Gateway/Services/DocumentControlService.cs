@@ -243,13 +243,6 @@ public static class DocumentControlService
             throw new AcadGatewayException("invalid_path", pathErr ?? "Invalid drawing path.");
         }
 
-        DatabaseHelpers.EnsureNoReparsePoints(normalized);
-
-        if (!File.Exists(normalized))
-        {
-            throw new AcadGatewayException("not_found", $"Drawing file not found: '{normalized}'.");
-        }
-
         return MainThread.InvokeAsync(() =>
         {
             Document? currentActive = AcApp.DocumentManager.MdiActiveDocument;
@@ -273,12 +266,17 @@ public static class DocumentControlService
                 throw new AcadGatewayException(openDecision.ErrorCode!, openDecision.ErrorMessage!);
             }
 
+            DatabaseHelpers.EnsureNoReparsePoints(normalized);
+            if (alreadyOpen is null && !File.Exists(normalized))
+            {
+                throw new AcadGatewayException("not_found", $"Drawing file not found: '{normalized}'.");
+            }
+
             if (currentActive is not null)
             {
                 Acad.EnsureQuiescent(currentActive);
             }
 
-            DatabaseHelpers.EnsureNoReparsePoints(normalized);
             Document target = alreadyOpen ?? AcApp.DocumentManager.Open(normalized, readOnly);
             AcApp.DocumentManager.MdiActiveDocument = target;
             DocumentSessionManager.ObserveActiveDocument(target.Name);

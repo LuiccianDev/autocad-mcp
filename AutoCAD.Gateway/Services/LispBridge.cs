@@ -120,6 +120,15 @@ public static class LispBridge
             throw new AcadGatewayException("invalid_path", pathErr ?? "Invalid AutoLISP file path.");
         }
 
+        // Verify Edit Guard / writability before probing local disk to avoid file-existence and syntax oracles.
+        await MainThread.InvokeAsync(() =>
+        {
+            Document doc = Acad.ActiveDocument;
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
+            Acad.ValidateWritable(doc, session, requireIdle: false);
+            return true;
+        }, Math.Min(GatewayProtocol.ClampLispTimeoutMs(timeoutMs), 5000), cancellationToken).ConfigureAwait(false);
+
         DatabaseHelpers.EnsureNoReparsePoints(normPath);
         if (!File.Exists(normPath))
         {
