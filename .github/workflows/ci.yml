@@ -75,6 +75,9 @@ jobs:
     - name: Run Gateway contract & wire tests
       run: dotnet run --project AutoCAD.Gateway.Tests -c Release --no-build
 
+    - name: Lint Python package (Ruff core + security)
+      run: uv run --directory AutoCAD.McpPython --frozen --all-extras ruff check .
+
     - name: Run Python test suite (pytest)
       run: uv run --directory AutoCAD.McpPython --frozen --all-extras pytest
 
@@ -107,6 +110,9 @@ jobs:
 
     - name: Run Gateway contract & wire tests (Linux)
       run: dotnet run --project AutoCAD.Gateway.Tests -c Release --no-build
+
+    - name: Lint Python package (Ruff core + security, Linux)
+      run: uv run --directory AutoCAD.McpPython --frozen --all-extras ruff check .
 
     - name: Run Python test suite (pytest on Linux)
       run: uv run --directory AutoCAD.McpPython --frozen --all-extras pytest

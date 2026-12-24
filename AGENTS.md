@@ -22,9 +22,10 @@ Project: **autocad-mcp** (AutoCAD 2027 & Civil 3D AI Gateway + MCP Server).
   .\scripts\build.ps1
   ```
 - **Never** break the MCP server STDIO transport: never write `Console.WriteLine` or logs to `stdout` inside `AutoCAD.McpServer`, as doing so corrupts JSON-RPC framing. Write diagnostics strictly to `Console.Error` (`stderr`).
-- Run .NET and Python test suites:
+- Run .NET and Python test/lint suites:
   ```powershell
   dotnet run --project AutoCAD.Gateway.Tests -c Release
+  uv run --directory AutoCAD.McpPython --all-extras ruff check .
   uv run --directory AutoCAD.McpPython --all-extras pytest
   ```
 

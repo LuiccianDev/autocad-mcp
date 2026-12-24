@@ -1,7 +1,9 @@
 """Pruebas unitarias para metadatos del paquete y consistencia con pyproject.toml."""
 
 from pathlib import Path
+
 import tomllib
+
 import autocad_mcp
 
 

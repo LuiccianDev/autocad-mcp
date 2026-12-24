@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 
 from autocad_mcp import runtime
-from autocad_mcp.cad_math import calculate_distance, calculate_polygon_area as compute_polygon_area
+from autocad_mcp.cad_math import calculate_distance
+from autocad_mcp.cad_math import calculate_polygon_area as compute_polygon_area
 from autocad_mcp.policy import error_json
 from autocad_mcp.tool_mode import catalog
 

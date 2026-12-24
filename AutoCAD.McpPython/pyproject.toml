@@ -19,7 +19,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering",
@@ -40,6 +39,7 @@ Issues = "https://github.com/LuiccianDev/autocad-mcp/issues"
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "ruff>=0.12.0,<1",
     "twine>=5.0.0",
 ]
 
@@ -57,3 +57,34 @@ packages = ["src/autocad_mcp"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes (unused imports, undefined names, F811 duplicate defs)
+    "W",   # pycodestyle warnings
+    "I",   # isort import ordering
+    "B",   # flake8-bugbear (common Python pitfalls)
+    "UP",  # pyupgrade (Python 3.10+ syntax)
+    "S",   # flake8-bandit security checks (exec/eval, shell=True, weak hashes, asserts, hardcoded secrets)
+]
+ignore = [
+    "E501",  # allow descriptive MCP tool docstrings and user-facing error messages
+    "UP038", # keep tuple isinstance() for CPython speed and compatibility with newer Ruff releases
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101", # pytest assertions
+    "S105", # synthetic test token strings
+    "S106", # synthetic test token arguments
+    "S107", # synthetic test token defaults
+    "S108", # negative path validation fixtures (e.g. /tmp/out.dwg)
+    "S603", # test runners invoking dotnet/pwsh without shell=True
+    "S607", # test runners invoking dotnet/pwsh via PATH
+]

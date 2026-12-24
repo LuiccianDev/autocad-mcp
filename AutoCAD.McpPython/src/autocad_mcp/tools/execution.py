@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 from autocad_mcp import runtime
-from autocad_mcp.cad_math import lisp_string
 from autocad_mcp.policy import (
     DEFAULT_LISP_LOAD_TIMEOUT_MS,
     DEFAULT_LISP_TIMEOUT_MS,

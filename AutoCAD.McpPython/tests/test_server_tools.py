@@ -5,8 +5,10 @@ import json
 import os
 import threading
 import time
+
 import httpx
 import pytest
+
 from autocad_mcp.client import AutoCADGatewayClient, discover_live_instance, is_pid_alive
 from autocad_mcp.server import mcp
 
@@ -386,8 +388,8 @@ def test_gateway_client_environment_overrides_and_validation(tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_client_http_headers_and_ping_encoding(monkeypatch, tmp_path):
-    from autocad_mcp.server import get_surface_elevation, ping_gateway
     import autocad_mcp.server as srv
+    from autocad_mcp.server import get_surface_elevation, ping_gateway
 
     called_endpoints = []
 
@@ -430,8 +432,8 @@ async def test_client_http_headers_and_ping_encoding(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_purge_and_clean_alias_parity(monkeypatch):
-    from autocad_mcp.server import purge_and_audit_drawing, clean_and_purge_drawing
     import autocad_mcp.server as srv
+    from autocad_mcp.server import clean_and_purge_drawing, purge_and_audit_drawing
 
     executed_commands = []
 
@@ -455,8 +457,8 @@ async def test_purge_and_clean_alias_parity(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_evaluate_lisp_uses_sync_bridge_and_clamps_timeout(monkeypatch):
-    from autocad_mcp.server import calculate_polygon_area, evaluate_lisp, execute_lisp
     import autocad_mcp.server as srv
+    from autocad_mcp.server import calculate_polygon_area, evaluate_lisp, execute_lisp
 
     posts = []
 
@@ -483,6 +485,7 @@ async def test_evaluate_lisp_uses_sync_bridge_and_clamps_timeout(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_phase3_native_payloads_and_security_guards(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.server import (
         activate_document,
         close_document,
@@ -494,7 +497,6 @@ async def test_phase3_native_payloads_and_security_guards(monkeypatch):
         query_entities,
         set_system_variable,
     )
-    import autocad_mcp.server as srv
 
     posts = []
 
@@ -613,6 +615,7 @@ async def test_phase4_catalog_and_guide_tools(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_phase5_drafting_blocks_plotting_and_civil3d_tools(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.server import (
         capture_screenshot,
         create_dimension,
@@ -625,7 +628,6 @@ async def test_phase5_drafting_blocks_plotting_and_civil3d_tools(monkeypatch):
         sample_civil3d_cross_section,
         set_block_attributes,
     )
-    import autocad_mcp.server as srv
 
     posts = []
     gets = []
@@ -808,9 +810,9 @@ async def test_phase6_security_regressions(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_phase6_parity_and_payload_regressions(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.cad_math import build_batch_geometry_lisp
     from autocad_mcp.server import configure_layout_page, create_dimension, export_pdf, modify_entity
-    import autocad_mcp.server as srv
 
     posts = []
     cmds = []
@@ -858,7 +860,13 @@ async def test_phase6_parity_and_payload_regressions(monkeypatch):
 async def test_v250_security_hardening_regressions():
     from autocad_mcp.compound import dispatch_compound_action
     from autocad_mcp.policy import parse_json_value, parse_string_list_strict
-    from autocad_mcp.server import configure_layout_page, create_layout, create_table, execute_batch_commands, export_pdf
+    from autocad_mcp.server import (
+        configure_layout_page,
+        create_layout,
+        create_table,
+        execute_batch_commands,
+        export_pdf,
+    )
     from autocad_mcp.tool_mode import catalog
 
     nan_list, nan_err = parse_json_value("[NaN, Infinity]", list, "pts")
@@ -894,6 +902,7 @@ async def test_v250_security_hardening_regressions():
 
 @pytest.mark.asyncio
 async def test_v260_native_tools_and_unified_outputs(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.server import (
         configure_layout_page,
         create_layout,
@@ -905,7 +914,6 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
         save_drawing,
         set_layer_state,
     )
-    import autocad_mcp.server as srv
 
     posts = []
 
@@ -995,9 +1003,9 @@ async def test_v260_native_tools_and_unified_outputs(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_plot_device_validation(monkeypatch):
+    import autocad_mcp.server as srv
     from autocad_mcp.policy import is_safe_plot_device_name
     from autocad_mcp.server import configure_layout_page, configure_layout_sheet
-    import autocad_mcp.server as srv
 
     for valid in (
         "DWG To PDF.pc3",
@@ -1088,8 +1096,8 @@ async def test_plot_device_validation(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_console_only_edit_guard_and_blocked_command_responses(monkeypatch):
-    from autocad_mcp.server import allow_edit_document, execute_command
     import autocad_mcp.server as srv
+    from autocad_mcp.server import allow_edit_document, execute_command
 
     async def mock_post_json(endpoint: str, payload: dict, timeout: float = 30.0):
         if endpoint == "session/allow-edit":
@@ -1317,9 +1325,10 @@ def test_discover_live_instance_stale_reused_pid_and_fallbacks(tmp_path):
 
 
 def test_process_start_time_helpers_windows_and_linux():
-    from datetime import datetime, timezone
     import os
     import sys
+    from datetime import datetime, timezone
+
     from autocad_mcp.client import (
         _filetime_to_utc,
         _get_process_start_time_utc,

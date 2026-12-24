@@ -4,19 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import stat as stat_mod
 import sys
 import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
 import httpx
 
 DEFAULT_PORT = 5055
-TOKEN_HEADER = "X-Gateway-Token"
+TOKEN_HEADER = "X-Gateway-Token"  # noqa: S105 - HTTP header name, not a credential
 MAX_DESCRIPTOR_BYTES = 16 * 1024
 PID_REUSE_GRACE_SECONDS = 5
 _WINDOWS_EPOCH_OFFSET_TICKS = 116_444_736_000_000_000
@@ -574,8 +575,8 @@ class AutoCADGatewayClient:
                 if old_client is not None and not old_client.is_closed:
                     try:
                         await old_client.aclose()
-                    except Exception:
-                        pass
+                    except (httpx.HTTPError, RuntimeError, OSError) as ex:
+                        print(f"[autocad-mcp] Warning closing stale HTTP client: {ex}", file=sys.stderr)
 
                 self._http_client = httpx.AsyncClient(
                     timeout=self.timeout,
@@ -639,7 +640,8 @@ class AutoCADGatewayClient:
                 return normalized_arg_url
             if normalized_arg_url is not None:
                 return normalized_arg_url
-            assert arg_port is not None
+            if arg_port is None:
+                raise ValueError("Gateway port or base_url must be provided.")
             return f"http://127.0.0.1:{arg_port}/", arg_port
 
         raw_env_port = os.getenv("AUTOCAD_GATEWAY_PORT")

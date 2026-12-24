@@ -7,6 +7,7 @@ import math
 import ntpath
 import re
 from typing import Any
+
 from autocad_mcp.cad_math import (
     MAX_GEOMETRY_VERTICES,
     all_finite,

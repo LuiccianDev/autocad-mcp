@@ -6,11 +6,15 @@
     twine check against the explicit generated artifact paths with strict exit-code checking.
 .PARAMETER Offline
     Pass --offline to uv build and uv run (requires pre-cached dependencies).
+.PARAMETER SkipLint
+    Skip running ruff check before building distributions.
 #>
 
 [CmdletBinding()]
 param(
-    [switch]$Offline
+    [switch]$Offline,
+
+    [switch]$SkipLint
 )
 
 Set-StrictMode -Version Latest
@@ -27,6 +31,16 @@ if (-not (Test-Path -LiteralPath $projectDir -PathType Container)) {
 }
 
 $null = Assert-CommandAvailable -Name "uv"
+
+if (-not $SkipLint) {
+    Write-Host "==> Running Ruff core and security checks..." -ForegroundColor Cyan
+    $lintArgs = @("run", "--directory", $projectDir, "--frozen", "--all-extras")
+    if ($Offline) {
+        $lintArgs += "--offline"
+    }
+    $lintArgs += @("ruff", "check", ".")
+    Invoke-CheckedNative -Command "uv" -Arguments $lintArgs -ErrorMessage "Ruff lint check failed"
+}
 
 Assert-NoReparsePointsTopDown -Path $distDir
 Write-Host "==> Cleaning old distribution artifacts..." -ForegroundColor Cyan
