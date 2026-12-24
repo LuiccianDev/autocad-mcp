@@ -1644,3 +1644,12 @@ async def test_no_fallback_to_default_port_5055_when_no_live_instance(tmp_path, 
         await client.aclose()
 
 
+def test_parse_lineweight_arg_handles_extreme_float_without_overflow():
+    from autocad_mcp.policy import parse_lineweight_arg
+
+    val, err = parse_lineweight_arg(1e308)
+    assert val is None
+    assert err is not None and "Unsupported numeric lineweight" in err
+
+
+

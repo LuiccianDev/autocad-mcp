@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)]
-    [string]$Token,
+    [SecureString]$Token,
+
+    [switch]$Prompt,
 
     [switch]$Persist,
 
@@ -11,28 +12,48 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if ([string]::IsNullOrWhiteSpace($Token)) {
-    $Token = "luiccian-" + [System.Security.Cryptography.RandomNumberGenerator]::GetHexString(64, $true)
-    Write-Host ""
-    Write-Host "[+] Generated new cryptographically random token (256-bit)..." -ForegroundColor Cyan
-} else {
-    $Token = $Token.Trim()
-    Write-Host ""
-    Write-Host "[+] Applying user-supplied token..." -ForegroundColor Cyan
-}
+$plainToken = $null
+$bstr = [IntPtr]::Zero
 
-# Always set for the current process; only persist to HKCU\Environment when -Persist is explicitly requested.
-$env:AUTOCAD_GATEWAY_TOKEN = $Token
-if ($Persist) {
-    [System.Environment]::SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", $Token, [System.EnvironmentVariableTarget]::User)
-}
+try {
+    if ($null -eq $Token -and $Prompt) {
+        $Token = Read-Host -Prompt "Enter AutoCAD Gateway token" -AsSecureString
+    }
 
-$masked = if ($Reveal) {
-    $Token
-} elseif ($Token.Length -le 12) {
-    "***"
-} else {
-    $Token.Substring(0, 8) + "..." + $Token.Substring($Token.Length - 4)
+    if ($null -ne $Token -and $Token.Length -gt 0) {
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Token)
+        $plainToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim()
+        Write-Host ""
+        Write-Host "[+] Applying user-supplied SecureString token..." -ForegroundColor Cyan
+    } else {
+        $plainToken = "luiccian-" + [System.Security.Cryptography.RandomNumberGenerator]::GetHexString(64, $true)
+        Write-Host ""
+        Write-Host "[+] Generated new cryptographically random token (256-bit)..." -ForegroundColor Cyan
+    }
+
+    if ([string]::IsNullOrWhiteSpace($plainToken) -or $plainToken.Length -lt 16) {
+        throw "Gateway token must be at least 16 characters long."
+    }
+
+    # Always set for the current process; only persist to HKCU\Environment when -Persist is explicitly requested.
+    $env:AUTOCAD_GATEWAY_TOKEN = $plainToken
+    if ($Persist) {
+        [System.Environment]::SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", $plainToken, [System.EnvironmentVariableTarget]::User)
+    }
+
+    $masked = if ($Reveal) {
+        $plainToken
+    } elseif ($plainToken.Length -le 12) {
+        "***"
+    } else {
+        $plainToken.Substring(0, 8) + "..." + $plainToken.Substring($plainToken.Length - 4)
+    }
+}
+finally {
+    if ($bstr -ne [IntPtr]::Zero) {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+    $plainToken = $null
 }
 
 $scopeLabel = if ($Persist) {
@@ -49,4 +70,6 @@ Write-Host "Configured Token     : $masked (pass -Reveal to display full value)"
 Write-Host ""
 Write-Host "Note: Leaving AUTOCAD_GATEWAY_TOKEN unset is recommended on single-user" -ForegroundColor Gray
 Write-Host "workstations so AutoCAD.Gateway auto-mints ephemeral per-session tokens." -ForegroundColor Gray
+Write-Host "To supply a custom token without shell history exposure, pass -Prompt or" -ForegroundColor Gray
+Write-Host "use a [SecureString] via -Token." -ForegroundColor Gray
 Write-Host ""

@@ -31,6 +31,7 @@ jobs:
     outputs:
       tag: ${{ steps.tag_info.outputs.tag }}
       version: ${{ steps.tag_info.outputs.version }}
+      commit: ${{ steps.tag_info.outputs.commit }}
 
     steps:
     - name: Validate checkout ref
@@ -38,6 +39,7 @@ jobs:
       shell: pwsh
       env:
         INPUT_TAG: ${{ github.event.inputs.tag_name }}
+        REF_TYPE: ${{ github.ref_type }}
         DEFAULT_REF: ${{ github.ref }}
       run: |
         $inputTag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
@@ -45,9 +47,11 @@ jobs:
           if (-not ($inputTag -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$')) {
             throw "Invalid tag_name input: '$inputTag'. Expected SemVer tag such as v2.5.0."
           }
-          $checkoutRef = $inputTag
-        } else {
+          $checkoutRef = "refs/tags/$inputTag"
+        } elseif ($env:REF_TYPE -eq "tag") {
           $checkoutRef = $env:DEFAULT_REF
+        } else {
+          throw "Release workflow requires a tag ref or an explicit existing SemVer tag_name input (got ref_type='$($env:REF_TYPE)', ref='$($env:DEFAULT_REF)')."
         }
         "ref=$checkoutRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
@@ -75,10 +79,20 @@ jobs:
           throw "Invalid release tag format: '$tag'. Expected SemVer tag such as v2.5.0."
         }
         $version = $tag.TrimStart('v')
-        Write-Host ">>> Resolved Release Tag: $tag"
+        $tagCommit = (& git rev-parse --verify "refs/tags/$tag^{commit}" 2>$null)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tagCommit)) {
+          throw "Git tag 'refs/tags/$tag' does not exist. Create and push the release tag before running this workflow."
+        }
+        $headCommit = (& git rev-parse HEAD).Trim()
+        $tagCommit = $tagCommit.Trim()
+        if ($headCommit -ne $tagCommit) {
+          throw "Checked-out commit '$headCommit' does not match tag '$tag' commit '$tagCommit'."
+        }
+        Write-Host ">>> Resolved Release Tag: $tag ($tagCommit)"
         Write-Host ">>> Resolved Version: $version"
         "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "commit=$headCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
     - name: Verify Version Synchronization
       shell: pwsh
@@ -178,6 +192,7 @@ jobs:
     needs: [build-release]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
       actions: write
@@ -189,13 +204,26 @@ jobs:
         name: release-artifacts
         path: release-artifacts
 
-    - name: Validate Release Tag
+    - name: Validate Release Tag and Commit
       shell: bash
       env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         RELEASE_TAG: ${{ needs.build-release.outputs.tag }}
+        EXPECTED_COMMIT: ${{ needs.build-release.outputs.commit }}
       run: |
         if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
           echo "ERROR: Invalid release tag format: '$RELEASE_TAG'. Expected SemVer tag such as v2.5.0." >&2
+          exit 1
+        fi
+        tag_obj_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type')
+        tag_obj_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')
+        if [ "$tag_obj_type" = "tag" ]; then
+          resolved_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_obj_sha" --jq '.object.sha')
+        else
+          resolved_sha="$tag_obj_sha"
+        fi
+        if [ "$resolved_sha" != "$EXPECTED_COMMIT" ]; then
+          echo "ERROR: Tag '$RELEASE_TAG' resolves to '$resolved_sha', expected build commit '$EXPECTED_COMMIT'." >&2
           exit 1
         fi
 
