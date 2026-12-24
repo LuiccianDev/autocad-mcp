@@ -221,7 +221,7 @@ if (-not (Test-Path -LiteralPath $contractsDll -PathType Leaf)) {
 }
 
 $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($gatewayDll)
-$appVersion = if ($versionInfo.FileVersion) { $versionInfo.FileVersion } else { "2.7.0.0" }
+$appVersion = if ($versionInfo.FileVersion) { $versionInfo.FileVersion } else { "3.0.0.0" }
 $contentsRoot = Join-Path $OutputDir "Contents"
 
 $versionTag = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff")

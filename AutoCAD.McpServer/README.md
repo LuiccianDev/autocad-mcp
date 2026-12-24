@@ -1,6 +1,6 @@
 # AutoCAD MCP Server (.NET 10)
 
-**Version:** 2.7.0  
+**Version:** 3.0.0  
 **Target Framework:** .NET 10 (`net10.0`)  
 **Protocol:** Model Context Protocol (MCP v2.2)  
 **Transport:** STDIO (JSON-RPC)  

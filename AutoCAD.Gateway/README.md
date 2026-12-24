@@ -1,6 +1,6 @@
 # AutoCAD AI Gateway — Technical Reference
 
-**Version:** 2.7.0  
+**Version:** 3.0.0  
 **Target Framework:** .NET 10 (`net10.0-windows`)  
 **Host Platform:** Autodesk AutoCAD 2027 & Civil 3D 2027 (x64)  
 **Technology:** C# / AutoCAD Managed .NET API (`acmgd`, `acdbmgd`, `accoremgd`, `AeccDbMgd`)  

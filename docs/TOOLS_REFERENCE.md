@@ -6,7 +6,7 @@ All coordinates, dimensions, and elevations are strictly interpreted in **meters
 
 ---
 
-## MCP Output Protocol (`v2.7.0`)
+## MCP Output Protocol (`v3.0.0`)
 
 At the MCP server boundary (`McpResultAdapter` in C# and `mcp_result.py` in Python), every tool response maps into native MCP `CallToolResult`:
 
@@ -222,7 +222,7 @@ C# Class: `AutoCAD.McpServer.Tools.ExecutionTools` | Python Module: `autocad_mcp
 | `load_lisp_file` | No | `POST /lisp/load` | `(file_path, timeout_ms=60000)` — Validate and load an external `.lsp` file synchronously (up to `16 MiB`). |
 | `zoom_extents` | No | `POST /execute` | `()` — Run `_.ZOOM E` in AutoCAD. |
 | `save_drawing` | Yes | `POST /documents/save` | `(file_path=None, overwrite=False, dwg_version='current', bak_and_rename=True, create_directories=False, expected_revision=None, document=None)` — Save active or target drawing in place or via `Database.SaveAs` with explicit `overwrite` and `create_directories` opt-ins and Edit Guard enforcement. |
-| `regen_all` | No | `POST /session/regen` | `(document=None)` — Regenerate all viewports synchronously via native Gateway endpoint (moved from `autocad_measurement` in `v2.7.0`). |
+| `regen_all` | No | `POST /session/regen` | `(document=None)` — Regenerate all viewports synchronously via native Gateway endpoint (moved from `autocad_measurement` in `v3.0.0`). |
 | `configure_drawing_units` | No | `POST /execute` | `()` — Configure metric meters (`INSUNITS=4`, `MEASUREMENT=1`, `LUNITS=2`, `LUPREC=3`). |
 
 **Legacy Aliases (3):** `ping_autocad_gateway` -> `ping_gateway`, `execute_lisp` -> `evaluate_lisp`, `configure_drawing_environment` -> `configure_drawing_units`.

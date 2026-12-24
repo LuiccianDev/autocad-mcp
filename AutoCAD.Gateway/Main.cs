@@ -25,7 +25,7 @@ public sealed class Main : IExtensionApplication
         Document? doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
         if (doc != null)
         {
-            string version = typeof(Main).Assembly.GetName().Version?.ToString(3) ?? "2.5.0";
+            string version = typeof(Main).Assembly.GetName().Version?.ToString(3) ?? "3.0.0";
             Editor ed = doc.Editor;
             ed.WriteMessage("\n=======================================================\n");
             ed.WriteMessage($">>> AutoCAD AI Gateway Plugin v{version}\n");

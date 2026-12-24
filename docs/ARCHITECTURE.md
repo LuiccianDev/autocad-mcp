@@ -69,7 +69,7 @@ flowchart TD
 
 ---
 
-## 3. Transport, Discovery & Security (`v2.7.0`)
+## 3. Transport, Discovery & Security (`v3.0.0`)
 
 - **Loopback `TcpListener`, HTTP/1.1 Keep-Alive & `{pid}.json` Discovery:** `HttpGatewayServer` binds strictly to `127.0.0.1` on an ephemeral or configured port and writes an owner-only `{pid}.json` discovery file verified against reparse points and OS process start time (PID reuse protection). Both `AutoCADGatewayClient` (.NET) and `client.py` (Python) canonicalize `localhost` to `127.0.0.1`, fail closed on invalid endpoint/token configuration (`config_error`), and use HTTP/1.1 keep-alive (`45s` idle timeout). Python discovery is lazy, async, and cached (`30s` TTL with dead-PID caching).
 - **Concurrency Caps & Pressure Shedding:** `HttpGatewayServer` bounds concurrent sockets (`MaxConcurrentConnections = 32`, returning `503 service_unavailable` when saturated) and sheds idle keep-alive sockets once fewer than `KeepAliveReserveSlots = 4` slots remain so idle pools cannot starve active callers.
@@ -110,7 +110,7 @@ sequenceDiagram
 
 ---
 
-## 5. Modular Gateway Services & MCP Output Protocol (`v2.7.0`)
+## 5. Modular Gateway Services & MCP Output Protocol (`v3.0.0`)
 
 ### Decomposed Gateway Services (`AutoCAD.Gateway/Services/`)
 - **Context & Entity CRUD:** `AutoCADContextReader`, `EntityQueryService`, `EntityService`, `EntityBuilder`, `EntityModifier`, `EntityTransformer`.
