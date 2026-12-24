@@ -48,6 +48,12 @@ $targets = @(
         Label       = $cleanVersion
     },
     @{
+        RelPath     = "AutoCAD.Gateway.Contracts\AutoCAD.Gateway.Contracts.csproj"
+        Pattern     = '<Version>[^<]+</Version>'
+        Replacement = "<Version>$cleanVersion</Version>"
+        Label       = $cleanVersion
+    },
+    @{
         RelPath     = "AutoCAD.Gateway\AutoCAD.Gateway.csproj"
         Pattern     = '<Version>[^<]+</Version>'
         Replacement = "<Version>$cleanVersion</Version>"
@@ -82,6 +88,12 @@ $targets = @(
         Pattern     = 'else\s*\{\s*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"\s*\}'
         Replacement = "else { `"$numericCore.0`" }"
         Label       = "$numericCore.0"
+    },
+    @{
+        RelPath     = "AutoCAD.Gateway\README.md"
+        Pattern     = '(?m)^\*\*Version:\*\*\s*[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?'
+        Replacement = "**Version:** $cleanVersion"
+        Label       = $cleanVersion
     },
     @{
         RelPath     = "AutoCAD.McpServer\README.md"

@@ -1,6 +1,6 @@
 # Quick Reference & Decision Tree (MCP Tools Cheat Sheet)
 
-This document serves as an actionable cheat sheet and decision guide for developers, engineers, and AI models interacting with **`autocad-mcp`** (`v2.7.0`, 90 tools: 76 canonical + 14 legacy aliases across 10 domains).
+This document serves as an actionable cheat sheet and decision guide for developers, engineers, and AI models interacting with **`autocad-mcp`** (`v3.0.0`, 90 tools: 76 canonical + 14 legacy aliases across 10 domains).
 
 - **Tool Modes (`AUTOCAD_MCP_TOOL_MODE`):** `granular` (default, 90 tools), `compound` (10 domain routers `autocad_context`–`autocad_execution` with `action="help"`), or `core` (28 high-leverage tools).
 - **Output Format (`AUTOCAD_MCP_OUTPUT_FORMAT`):** `compact` (default, token-reduced summary + `structuredContent`) or `json` (raw JSON text).

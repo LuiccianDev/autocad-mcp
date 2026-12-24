@@ -584,7 +584,7 @@ public sealed class RequestRouter
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "2.5.0";
+        return asm.GetName().Version?.ToString(3) ?? "3.0.0";
     }
 
     private static bool TryGetFiniteOpt(

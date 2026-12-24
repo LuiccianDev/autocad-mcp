@@ -10,9 +10,9 @@ Active security updates and bug fixes are provided for the following versions:
 
 | Component | Version | Support Status |
 |---|---|---|
-| `AutoCAD.Gateway` | v2.7.x | Supported |
-| `AutoCAD.McpServer` | v2.7.x | Supported |
-| `AutoCAD.McpPython` | v2.7.x | Supported |
+| `AutoCAD.Gateway` | v3.0.x | Supported |
+| `AutoCAD.McpServer` | v3.0.x | Supported |
+| `AutoCAD.McpPython` | v3.0.x | Supported |
 | .NET SDK | .NET 10 | Supported |
 | Autodesk Platform | AutoCAD / Civil 3D 2027 | Supported |
 

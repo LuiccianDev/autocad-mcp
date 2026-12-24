@@ -5,7 +5,7 @@
     Validates SemVer inputs strictly, extracts the matching section from CHANGELOG.md when present,
     and writes UTF-8 without BOM to -OutputPath.
 .EXAMPLE
-    .\scripts\generate-release-notes.ps1 -Version "2.7.0" -Tag "v2.7.0" -OutputPath "release_body.md"
+    .\scripts\generate-release-notes.ps1 -Version "3.0.0" -Tag "v3.0.0" -OutputPath "release_body.md"
 #>
 
 [CmdletBinding()]
@@ -31,7 +31,7 @@ if ($cleanVersion -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
     throw "Invalid SemVer version '$cleanVersion'."
 }
 if ($cleanTag -cnotmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
-    throw "Invalid SemVer tag '$cleanTag'. Expected leading 'v' (for example 'v2.7.0')."
+    throw "Invalid SemVer tag '$cleanTag'. Expected leading 'v' (for example 'v3.0.0')."
 }
 if ($cleanTag.Substring(1) -ne $cleanVersion) {
     throw "Tag '$cleanTag' does not match version '$cleanVersion'."

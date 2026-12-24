@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.7.0] - Unreleased
+## [3.0.0] - 2026-12-24
+
+> **Breaking Changes (vs. v2.5.0):** Edit Guard and Restricted Mode now default to enabled (`AI_ALLOW_EDIT` is console-only); `regen_all` moved from `autocad_measurement` to `autocad_execution` in `compound` mode; file writes require explicit `overwrite=true` / `create_directories=true` opt-ins; silent fallback to `127.0.0.1:5055` is removed (`gateway_unreachable`); `{pid}.json` requires ISO-8601 `started_utc`; `capture_screenshot`/`autocad_context` and in-place overwriters updated their MCP `ToolAnnotations`; and `scripts/set-gateway-token.ps1` / `scripts/start-mcp.ps1` no longer accept plaintext CLI token strings (`[SecureString]` / `-Prompt`).
 
 ### Added
 - **Modernized MCP Output Protocol (`AUTOCAD_MCP_OUTPUT_FORMAT`):**
@@ -37,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PDF Plotting, Lockfile & Bundle Installer Fixes:**
   - Activated inactive target layouts temporarily before `PlotInfoValidator.Validate` in `PlottingService.BuildValidatedPlotInfo` (preventing `eLayoutNotCurrent`) and restored the prior layout on Phase 1 validation or Phase 3 errors.
   - Added `PlottingPolicy.IsPdfPlotDevice` and `TryResolvePdfPlotDevice` so layouts inheriting non-PDF physical printers fall back to `DWG To PDF.pc3` with an explicit warning during PDF export.
-  - Enforced `overwrite` and `create_directories` opt-ins inside `GatewayIoHelpers.PreparePlotTarget` before creating directories or probing locks, synchronized `AutoCAD.McpPython/uv.lock` to `2.7.0`, and fixed `Test-BundleUnlocked` under `Set-StrictMode` in `scripts/install-bundle.ps1`.
+  - Enforced `overwrite` and `create_directories` opt-ins inside `GatewayIoHelpers.PreparePlotTarget` before creating directories or probing locks, synchronized `AutoCAD.McpPython/uv.lock` to `3.0.0`, and fixed `Test-BundleUnlocked` under `Set-StrictMode` in `scripts/install-bundle.ps1`.
 - **Error Envelope & Windows Test Portability:**
   - Normalized non-envelope HTTP 4xx/5xx JSON responses across Python and .NET clients, aligned document tool error codes (`invalid_path`, `forbidden`), and skipped symlink-creation assertions gracefully on Windows hosts lacking `SeCreateSymbolicLinkPrivilege`.
 
@@ -58,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Refactored `TryEnsureNoReparsePoints` to top-down traversal, moved reparse checks before `Directory.CreateDirectory` in `PrepareSaveTarget`, added UI-thread reparse/overwrite re-checks across save/plot/open/new/raster/title-block paths, switched `LispBridge.LoadFileAsync` to bounded streaming reads, and moved `File.Exists` probes after Edit Guard / focus-guard checks.
   - Added UI-thread anti-DoS budgets (`MaxContextEntitiesScan` and `MaxQueryFilterItems = 256` in `EntityQueryService`, cumulative vertex and `MaxBlockNestingDepth = 8` expansion caps in `BlockService`, clone complexity accounting in `EntityTransformer`, finite `Round4` guards, and `ScreenshotGate`), Windows 8.3 canonicalization via `GetLongPathNameW`, required `started_utc` in `{pid}.json` descriptors (**breaking** for legacy descriptors without `started_utc`), and `PROCESS_QUERY_LIMITED_INFORMATION`-only probes in Python with duplicate helper cleanup.
   - Reclassified `capture_screenshot` / `capture_screen` (and `autocad_context`) to `readOnlyHint=false, idempotentHint=false, openWorldHint=true` and marked `modify_entity`, `set_block_attributes`, `set_layer_state`, `configure_layout_page`, and `cancel_command` as `destructiveHint=true` (**breaking** annotation hint change).
-  - Hardened `release.yml` to require tag refs pointing to the exact built commit SHA under `environment: release`, bounded `hatchling>=1.25.0,<2` in `pyproject.toml`, guarded `policy.py:_lineweight_from_number` against `OverflowError`, migrated `scripts/set-gateway-token.ps1` and `scripts/start-mcp.ps1` to `[SecureString]` / `-Prompt` (**breaking** for plaintext CLI token arguments), and refreshed `SECURITY.md` for `v2.7.x`.
+  - Hardened `release.yml` to require tag refs pointing to the exact built commit SHA under `environment: release`, bounded `hatchling>=1.25.0,<2` in `pyproject.toml`, guarded `policy.py:_lineweight_from_number` against `OverflowError`, migrated `scripts/set-gateway-token.ps1` and `scripts/start-mcp.ps1` to `[SecureString]` / `-Prompt` (**breaking** for plaintext CLI token arguments), and refreshed `SECURITY.md` for `v3.0.x`.
   - Consolidated shared PowerShell security helpers into `scripts/lib/ScriptCommon.psm1` (strict token validation, top-down reparse-point checks, native exit-code checking, UTF-8 without BOM), hardened all 7 `scripts/*.ps1` utilities (fixing missing `$LASTEXITCODE` checks in `build-python-dist.ps1`, CWD-independent matching and `-DryRun` in `bump-version.ps1`, `CHANGELOG.md` extraction in `generate-release-notes.ps1`, streaming SHA-256 + `-Verify` in `install-bundle.ps1`, `-Clear` in `set-gateway-token.ps1`, STDIO-safe errors + `-ToolMode`/`-OutputFormat` in `start-mcp.ps1`, and English output in `build.ps1`), rewrote `examples/scripts/test_gateway.{ps1,sh}` with masked tokens and read-only checks, fixed `-GenerateNew` in `docs/TROUBLESHOOTING.md`, and added `test_scripts_hygiene.py`.
   - Configured Ruff (`E`, `F`, `W`, `I`, `B`, `UP`, `S`) in `AutoCAD.McpPython/pyproject.toml`, `.github/workflows/ci.yml`, and `scripts/build-python-dist.ps1`, and resolved all baseline findings (replacing production `assert` in `client.py`, narrowing silent exception handlers to `stderr`, removing unused/deprecated imports, and sorting imports).
 

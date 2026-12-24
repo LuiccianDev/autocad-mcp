@@ -1,4 +1,4 @@
-"""Unit and integration tests for MCP v2.7 output adaptation, ImageContent, isError, and ToolAnnotations."""
+"""Unit and integration tests for MCP v3.0 output adaptation, ImageContent, isError, and ToolAnnotations."""
 
 from __future__ import annotations
 

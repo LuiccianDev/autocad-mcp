@@ -118,7 +118,7 @@ def test_powershell_ast_parse_and_safe_functional_smoke(tmp_path: Path) -> None:
 
     # 2. bump-version.ps1 -DryRun works from an unrelated working directory
     res_bump = subprocess.run(
-        [pwsh, "-NoProfile", "-File", str(SCRIPTS_DIR / "bump-version.ps1"), "-NewVersion", "2.7.0", "-DryRun"],
+        [pwsh, "-NoProfile", "-File", str(SCRIPTS_DIR / "bump-version.ps1"), "-NewVersion", "3.0.0", "-DryRun"],
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
@@ -136,9 +136,9 @@ def test_powershell_ast_parse_and_safe_functional_smoke(tmp_path: Path) -> None:
             "-File",
             str(SCRIPTS_DIR / "generate-release-notes.ps1"),
             "-Version",
-            "2.7.0",
+            "3.0.0",
             "-Tag",
-            "v2.7.0",
+            "v3.0.0",
             "-OutputPath",
             str(out_notes),
         ],
@@ -150,7 +150,7 @@ def test_powershell_ast_parse_and_safe_functional_smoke(tmp_path: Path) -> None:
     assert res_notes.returncode == 0, f"generate-release-notes failed:\n{res_notes.stderr}\n{res_notes.stdout}"
     raw_bytes = out_notes.read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf"), "release_body.md must be UTF-8 without BOM"
-    assert "Version 2.7.0" in raw_bytes.decode("utf-8")
+    assert "Version 3.0.0" in raw_bytes.decode("utf-8")
 
     # 4. install-bundle.ps1 -NoBuild -> -Verify -> -Uninstall in isolated temp dir
     bundle_dir = tmp_path / "AutoCAD.Gateway.bundle"

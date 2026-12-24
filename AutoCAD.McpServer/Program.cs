@@ -41,7 +41,7 @@ builder.Services.AddMcpServer(options =>
     options.ServerInfo = new()
     {
         Name = "AutoCAD_AI_Context_Server",
-        Version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "2.7.0"
+        Version = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "3.0.0"
     };
 })
 .WithStdioServerTransport()
