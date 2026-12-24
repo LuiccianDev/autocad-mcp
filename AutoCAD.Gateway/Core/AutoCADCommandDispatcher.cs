@@ -11,12 +11,95 @@ namespace AutoCAD.Gateway.Core;
 /// </summary>
 public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
 {
+    /// <summary>
+    /// Upper bound for keeping <see cref="IsExecuteInFlight"/> active after dispatching a command string,
+    /// ensuring the human console is never permanently locked if a command hangs or prompts for input.
+    /// </summary>
+    public const int ExecuteInFlightTimeoutMs = 5_000;
+
     private readonly record struct QueuedCommand(Document? ExpectedDocument, string Command);
+
+    private static long _executeActiveUntilTickMs;
+    private static int _idleClearSubscribed;
+    private static readonly EventHandler ClearExecuteOnIdleHandler = static (_, _) => TryClearExecuteInFlight();
 
     private readonly ConcurrentQueue<QueuedCommand> _commandQueue = new();
     private readonly Lock _enqueueLock = new();
     private readonly EventHandler _idleHandler;
     private int _idleSubscribed;
+
+    /// <summary>
+    /// Returns true while a Gateway <c>/execute</c> command string is still draining in AutoCAD
+    /// (bounded by <see cref="ExecuteInFlightTimeoutMs"/>).
+    /// </summary>
+    public static bool IsExecuteInFlight =>
+        Environment.TickCount64 < Interlocked.Read(ref _executeActiveUntilTickMs);
+
+    private static void MarkExecuteInFlight()
+    {
+        long targetTick = Environment.TickCount64 + ExecuteInFlightTimeoutMs;
+        while (true)
+        {
+            long current = Interlocked.Read(ref _executeActiveUntilTickMs);
+            if (current >= targetTick)
+            {
+                break;
+            }
+
+            if (Interlocked.CompareExchange(ref _executeActiveUntilTickMs, targetTick, current) == current)
+            {
+                break;
+            }
+        }
+
+        if (Interlocked.CompareExchange(ref _idleClearSubscribed, 1, 0) == 0)
+        {
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Application.Idle += ClearExecuteOnIdleHandler;
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _idleClearSubscribed, 0);
+            }
+        }
+    }
+
+    private static void TryClearExecuteInFlight()
+    {
+        try
+        {
+            int cmdActive = 0;
+            try
+            {
+                object? raw = Autodesk.AutoCAD.ApplicationServices.Application.GetSystemVariable("CMDACTIVE");
+                cmdActive = Convert.ToInt32(raw, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                cmdActive = 0;
+            }
+
+            if (cmdActive == 0 || Environment.TickCount64 >= Interlocked.Read(ref _executeActiveUntilTickMs))
+            {
+                Interlocked.Exchange(ref _executeActiveUntilTickMs, 0);
+                Autodesk.AutoCAD.ApplicationServices.Application.Idle -= ClearExecuteOnIdleHandler;
+                Interlocked.Exchange(ref _idleClearSubscribed, 0);
+            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _executeActiveUntilTickMs, 0);
+            try
+            {
+                Autodesk.AutoCAD.ApplicationServices.Application.Idle -= ClearExecuteOnIdleHandler;
+            }
+            catch
+            {
+            }
+            Interlocked.Exchange(ref _idleClearSubscribed, 0);
+        }
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="AutoCADCommandDispatcher"/> class.
@@ -39,6 +122,8 @@ public sealed class AutoCADCommandDispatcher : IAutoCADCommandDispatcher
     {
         ArgumentNullException.ThrowIfNull(document);
         if (string.IsNullOrWhiteSpace(command)) return;
+
+        MarkExecuteInFlight();
 
         // \x03\x03 cancels any previous stuck command before injecting the payload.
         string safeCommand = "\x03\x03" + command;

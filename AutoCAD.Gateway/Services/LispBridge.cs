@@ -35,6 +35,10 @@ public static class LispBridge
 
     private static readonly ConcurrentDictionary<string, PendingRequest> Requests = new();
     private static readonly SemaphoreSlim EvaluationGate = new(1, 1);
+    private static int _evaluatingCount;
+
+    /// <summary>Returns true while a Gateway AutoLISP evaluation is currently active.</summary>
+    public static bool IsEvaluating => Volatile.Read(ref _evaluatingCount) > 0;
 
     /// <summary>Supplies wrapped AutoLISP source text to the active AutoCAD evaluation wrapper.</summary>
     [LispFunction("acad-mcp-source")]
@@ -183,6 +187,7 @@ public static class LispBridge
         string token = "amcp" + Guid.NewGuid().ToString("N");
         var pending = new PendingRequest(wrappedSource);
         Requests[token] = pending;
+        Interlocked.Increment(ref _evaluatingCount);
         string documentName = string.Empty;
 
         try
@@ -258,6 +263,7 @@ public static class LispBridge
         }
         finally
         {
+            Interlocked.Decrement(ref _evaluatingCount);
             Requests.TryRemove(token, out _);
             EvaluationGate.Release();
         }

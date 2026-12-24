@@ -181,6 +181,12 @@ public static class DocumentControlService
 
         return MainThread.InvokeAsync(() =>
         {
+            Document? currentActive = AcApp.DocumentManager.MdiActiveDocument;
+            if (currentActive is not null)
+            {
+                Acad.EnsureQuiescent(currentActive);
+            }
+
             Document newDoc = AcApp.DocumentManager.Add(resolvedTemplate);
             AcApp.DocumentManager.MdiActiveDocument = newDoc;
             DocumentSessionManager.ObserveActiveDocument(newDoc.Name);
@@ -369,11 +375,13 @@ public static class DocumentControlService
         {
             Document doc = Acad.ResolveDocument(targetName);
             DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
-            if (DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
+            GuardDecision closeDecision = SecurityPolicy.EvaluateCloseDocumentGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                DocumentSessionManager.RestrictedExecutionEnabled,
+                session.IsManaged);
+            if (!closeDecision.Allowed)
             {
-                throw new AcadGatewayException(
-                    "edit_guard",
-                    $"Drawing '{doc.Name}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD before closing via automation, or create a new drawing with new_drawing.");
+                throw new AcadGatewayException(closeDecision.ErrorCode!, closeDecision.ErrorMessage!);
             }
 
             Acad.EnsureQuiescent(doc);
@@ -401,6 +409,14 @@ public static class DocumentControlService
                     throw new AcadGatewayException(
                         "bad_argument",
                         $"Unsaved drawing '{closedName}' requires an explicit 'save_as' .dwg path to save before closing.");
+                }
+
+                Document? conflict = DocumentSessionManager.FindOpenDocument(destination);
+                if (conflict is not null && !ReferenceEquals(conflict, doc))
+                {
+                    throw new AcadGatewayException(
+                        "busy",
+                        $"Target path '{destination}' is already open in another AutoCAD document window.");
                 }
 
                 DatabaseHelpers.EnsureNoReparsePoints(destination);
@@ -486,9 +502,12 @@ public static class DocumentControlService
             throw new AcadGatewayException("bad_argument", $"Invalid system variable name '{name}'.");
         }
 
-        if (SecurityPolicy.IsBlockedSystemVariable(name))
+        GuardDecision sysvarPreGuard = SecurityPolicy.EvaluateSetSystemVariableGuard(
+            name,
+            DocumentSessionManager.RestrictedExecutionEnabled);
+        if (!sysvarPreGuard.Allowed)
         {
-            throw new AcadGatewayException("forbidden", $"Modifying security-sensitive system variable '{name}' is blocked.");
+            throw new AcadGatewayException(sysvarPreGuard.ErrorCode!, sysvarPreGuard.ErrorMessage!);
         }
 
         if (!root.TryGetProperty("value", out JsonElement valEl) || valEl.ValueKind == JsonValueKind.Null)
@@ -520,6 +539,15 @@ public static class DocumentControlService
             try
             {
                 object coerced = CoerceSysVarValue(name, valEl, current);
+                GuardDecision sysvarPostGuard = SecurityPolicy.EvaluateSetSystemVariableGuard(
+                    name,
+                    DocumentSessionManager.RestrictedExecutionEnabled,
+                    coerced as string);
+                if (!sysvarPostGuard.Allowed)
+                {
+                    throw new AcadGatewayException(sysvarPostGuard.ErrorCode!, sysvarPostGuard.ErrorMessage!);
+                }
+
                 AcApp.SetSystemVariable(name, coerced);
             }
             catch (AcadGatewayException)

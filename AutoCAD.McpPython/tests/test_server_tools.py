@@ -1570,3 +1570,36 @@ async def test_python_client_reuses_single_keepalive_tcp_connection(tmp_path):
         await client.aclose()
         server.close()
         await server.wait_closed()
+
+
+def test_expanded_blocked_system_variables():
+    from autocad_mcp.policy import is_blocked_sysvar
+
+    for name in (
+        "MTEXTED",
+        "SECUREREMOTEACCESS",
+        "LOGFILEPATH",
+        "ACTPATH",
+        "ACTRECPATH",
+        "XLOADPATH",
+        "FONTALT",
+        "FONTMAP",
+        "DCTCUST",
+        "DCTMAIN",
+        "TOOLPALETTEPATH",
+        "INETLOCATION",
+        "SYSMON",
+        "HPMAXLINES",
+        "PROXYNOTICE",
+        "DWGCHECK",
+        "SDI",
+        "STARTUP",
+        "NOMUTT",
+        "XLOADCTL",
+        "LISPSYS",
+        "REMEMBERFOLDERS",
+        "HYPERLINKBASE",
+    ):
+        assert is_blocked_sysvar(name), f"Expected {name} to be blocked"
+        assert is_blocked_sysvar(f"_.{name.lower()}"), f"Expected prefixed {name} to be blocked"
+

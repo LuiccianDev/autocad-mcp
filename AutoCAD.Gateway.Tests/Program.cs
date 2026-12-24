@@ -1395,9 +1395,58 @@ internal static class Program
         AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("  \x03\x03_.-ai_allow_edit\n"), "Mixed prefix/case/cancel ai_allow_edit blocked");
         AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_.ZOOM\nE\nAI_EDIT_GUARD\n"), "Chained AI_EDIT_GUARD after ZOOM blocked");
         AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_.REGEN;AI_START_SERVER"), "Semicolon-chained AI_START_SERVER blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_.REGEN AI_EDIT_GUARD\n"), "Space-chained AI_EDIT_GUARD blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("_.ZOOM _E\tAI_ALLOW_EDIT\n"), "Tab-chained AI_ALLOW_EDIT blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("\u001bAI_EDIT_GUARD\n"), "ESC-prefixed AI_EDIT_GUARD blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("(command \"AI_EDIT_GUARD\")\n"), "Inline LISP command AI_EDIT_GUARD blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("(command (strcat \"AI_\" \"EDIT_GUARD\"))\n"), "Inline LISP dynamic command blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("(command-s \"AI_ALLOW_EDIT\")\n"), "Inline LISP command-s blocked");
+        AssertTrue(SecurityPolicy.IsBlockedExecuteCommand("(vl-cmdf \"AI_STOP_SERVER\")\n"), "Inline LISP vl-cmdf blocked");
         AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.ZOOM\nE\n"), "Normal ZOOM command allowed");
         AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.-LAYER\n_M\nWALLS\n\n"), "Normal LAYER command allowed");
         AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.LINE 0,0 10,10 \n"), "Normal LINE command allowed");
+        AssertTrue(!SecurityPolicy.IsBlockedExecuteCommand("_.TEXT 0,0 2.5 0 Plan (1:100)\n"), "Normal TEXT with parentheses allowed");
+
+        // 5b. Console-only sink guard policy
+        AssertTrue(SecurityPolicy.IsInteractiveConsoleCommandAllowed(0, lispEvaluating: false, executeInFlight: false),
+            "Interactive console command allowed when idle");
+        AssertTrue(!SecurityPolicy.IsInteractiveConsoleCommandAllowed(CommandLineState.ScriptActiveBit, lispEvaluating: false, executeInFlight: false),
+            "Console command blocked while script active");
+        AssertTrue(!SecurityPolicy.IsInteractiveConsoleCommandAllowed(CommandLineState.LispActiveBit, lispEvaluating: false, executeInFlight: false),
+            "Console command blocked while AutoLISP active");
+        AssertTrue(!SecurityPolicy.IsInteractiveConsoleCommandAllowed(0, lispEvaluating: true, executeInFlight: false),
+            "Console command blocked while LispBridge evaluating");
+        AssertTrue(!SecurityPolicy.IsInteractiveConsoleCommandAllowed(0, lispEvaluating: false, executeInFlight: true),
+            "Console command blocked while /execute dispatch in flight");
+
+        // 5c. Expanded sysvar denylist, Restricted Mode allowlist, and UNC/control filtering
+        foreach (string blocked in new[]
+        {
+            "MTEXTED", "SECUREREMOTEACCESS", "LOGFILEPATH", "ACTPATH", "ACTRECPATH",
+            "XLOADPATH", "FONTALT", "FONTMAP", "DCTCUST", "DCTMAIN", "TOOLPALETTEPATH",
+            "INETLOCATION", "SYSMON", "HPMAXLINES", "PROXYNOTICE", "DWGCHECK", "SDI",
+            "STARTUP", "NOMUTT", "XLOADCTL", "LISPSYS", "REMEMBERFOLDERS", "HYPERLINKBASE",
+        })
+        {
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable(blocked), $"Blocked sysvar rejected: {blocked}");
+            AssertTrue(SecurityPolicy.IsBlockedSystemVariable($"_.{blocked}"), $"Prefixed blocked sysvar rejected: _.{blocked}");
+            GuardDecision sysvarDenied = SecurityPolicy.EvaluateSetSystemVariableGuard(blocked, restrictedModeEnabled: true);
+            AssertTrue(!sysvarDenied.Allowed && sysvarDenied.ErrorCode == "forbidden", $"EvaluateSetSystemVariableGuard blocks {blocked}");
+        }
+
+        AssertTrue(SecurityPolicy.EvaluateSetSystemVariableGuard("INSUNITS", restrictedModeEnabled: true).Allowed,
+            "Drawing-scoped INSUNITS allowed in Restricted Mode");
+        AssertTrue(SecurityPolicy.EvaluateSetSystemVariableGuard("DIMSCALE", restrictedModeEnabled: true).Allowed,
+            "Drawing-scoped DIMSCALE allowed in Restricted Mode");
+        GuardDecision nonAllowlistedRestricted = SecurityPolicy.EvaluateSetSystemVariableGuard("UNKNOWN_PROFILE_VAR", restrictedModeEnabled: true);
+        AssertTrue(!nonAllowlistedRestricted.Allowed && nonAllowlistedRestricted.ErrorCode == "restricted_mode",
+            "Non-allowlisted sysvar denied in Restricted Mode");
+        GuardDecision uncSysvar = SecurityPolicy.EvaluateSetSystemVariableGuard("CLAYER", restrictedModeEnabled: true, stringValue: @"\\attacker\share\layer");
+        AssertTrue(!uncSysvar.Allowed && uncSysvar.ErrorCode == "forbidden",
+            "UNC string sysvar value rejected");
+        GuardDecision ctrlSysvar = SecurityPolicy.EvaluateSetSystemVariableGuard("CLAYER", restrictedModeEnabled: true, stringValue: "A\nB");
+        AssertTrue(!ctrlSysvar.Allowed && ctrlSysvar.ErrorCode == "forbidden",
+            "Control char string sysvar value rejected");
 
         // 5. LispBridge dispatch expression omits (vl-load-com) by default and passes syntax validation
         string defaultDispatch = LispSyntax.BuildDispatchExpression("amcp1234", allowLispCom: false);
@@ -1631,6 +1680,32 @@ internal static class Program
         AssertEqual(403, GatewayProtocol.MapErrorCodeToHttpStatus("restricted_mode"), "restricted_mode maps to 403");
         AssertEqual(409, GatewayProtocol.MapErrorCodeToHttpStatus("read_only"), "read_only maps to 409");
         AssertEqual(409, GatewayProtocol.MapErrorCodeToHttpStatus("busy"), "busy maps to 409");
+
+        // 6. CloseDocument and PlotPdf guard matrices
+        GuardDecision closeRestrictedUnmanaged = SecurityPolicy.EvaluateCloseDocumentGuard(
+            editGuardEnabled: false, restrictedModeEnabled: true, isManaged: false);
+        AssertTrue(!closeRestrictedUnmanaged.Allowed && closeRestrictedUnmanaged.ErrorCode == "restricted_mode",
+            "close_document blocked on unmanaged drawing under Restricted Mode even when Edit Guard is off");
+
+        GuardDecision closeEditGuardUnmanaged = SecurityPolicy.EvaluateCloseDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: false, isManaged: false);
+        AssertTrue(!closeEditGuardUnmanaged.Allowed && closeEditGuardUnmanaged.ErrorCode == "edit_guard",
+            "close_document blocked on unmanaged drawing under Edit Guard");
+
+        GuardDecision closeManaged = SecurityPolicy.EvaluateCloseDocumentGuard(
+            editGuardEnabled: true, restrictedModeEnabled: true, isManaged: true);
+        AssertTrue(closeManaged.Allowed,
+            "close_document allowed on managed drawing");
+
+        GuardDecision plotMkdirRestricted = SecurityPolicy.EvaluatePlotPdfGuard(
+            restrictedModeEnabled: true, createDirectories: true);
+        AssertTrue(!plotMkdirRestricted.Allowed && plotMkdirRestricted.ErrorCode == "restricted_mode",
+            "export_pdf create_directories=true blocked under Restricted Mode");
+
+        GuardDecision plotNoMkdirRestricted = SecurityPolicy.EvaluatePlotPdfGuard(
+            restrictedModeEnabled: true, createDirectories: false);
+        AssertTrue(plotNoMkdirRestricted.Allowed,
+            "export_pdf create_directories=false allowed under Restricted Mode");
     }
 
     private sealed class CountingStubHandler(Action onSend) : HttpMessageHandler
