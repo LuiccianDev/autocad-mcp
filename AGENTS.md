@@ -123,5 +123,5 @@ Whenever substantial changes are made (new/renamed MCP tools, Gateway routes, ar
 2. **Source-Verified Accuracy:** Cross-check every documented tool name, signature, route, count, and environment variable directly against `GatewayToolCatalog.cs`, `AutoCADToolCatalog.cs`, and `tool_mode.py`—never copy names from memory.
 3. **Use `docs-craft` Properly:** Follow the `docs-craft` skills (`docs-sync`, `docs-writer`, `readme-craft`) for formatting hygiene (PyPI-safe HTML in `AutoCAD.McpPython/README.md`, GFM/Mermaid in root/docs, zero decorative emojis) and always run:
    ```powershell
-   python "C:\Users\DAVID\.gemini\config\plugins\docs-craft\scripts\check_docs.py" --repo-root . --json
+   python "<path-to-docs-craft>/scripts/check_docs.py" --repo-root . --json
    ```
