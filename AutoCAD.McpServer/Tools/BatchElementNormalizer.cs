@@ -294,6 +294,12 @@ internal static class BatchElementNormalizer
         var list = new List<double[]>();
         foreach (JsonElement pt in prop.Value.EnumerateArray())
         {
+            if (list.Count >= SecurityPolicy.MaxGeometryVertices)
+            {
+                error = $"Polyline cannot exceed {SecurityPolicy.MaxGeometryVertices} vertices.";
+                return false;
+            }
+
             if (pt.ValueKind == JsonValueKind.Array)
             {
                 int len = pt.GetArrayLength();

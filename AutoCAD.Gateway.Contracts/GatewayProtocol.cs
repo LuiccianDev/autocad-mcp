@@ -23,6 +23,9 @@ public static class GatewayProtocol
     /// <summary>Maximum allowed HTTP request head size in bytes (64 KiB).</summary>
     public const int MaxHeaderBytes = 64 * 1024;
 
+    /// <summary>Maximum number of concurrent TCP connections handled by the loopback Gateway.</summary>
+    public const int MaxConcurrentConnections = 32;
+
     /// <summary>Minimum permitted LISP evaluation timeout in milliseconds.</summary>
     public const int MinLispTimeoutMs = 250;
 
@@ -54,11 +57,11 @@ public static class GatewayProtocol
     public static int MapErrorCodeToHttpStatus(string? code) => code switch
     {
         "bad_argument" or "bad_handle" or "bad_json" or "bad_query" or "bad_request" or "bad_utf8" or "invalid_path" => 400,
-        "edit_guard" or "forbidden" or "restricted_mode" => 403,
+        "edit_guard" or "edit_guard_console_only" or "blocked_command" or "forbidden" or "restricted_mode" => 403,
         "not_found" => 404,
         "busy" or "read_only" or "no_document" or "ambiguous_document" or "revision_conflict" or "already_running" or "already_exists" or "layer_in_use" or "unsaved_changes" or "autocad_error" or "civil_unavailable" => 409,
         "lisp_error" => 422,
-        "gateway_stopped" => 503,
+        "gateway_stopped" or "queue_full" or "service_unavailable" => 503,
         "lisp_timeout" or "timeout" => 504,
         _ => 500,
     };
@@ -115,7 +118,30 @@ public static class GatewayProtocol
     }
 
     /// <summary>
-    /// Validates that <paramref name="rawUrl"/> is an absolute loopback http or https URI.
+    /// Returns true when <paramref name="token"/> is non-empty and consists only of
+    /// visible printable ASCII characters (0x21–0x7E) without whitespace or control characters.
+    /// </summary>
+    public static bool IsValidToken(string? token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return false;
+        }
+
+        foreach (char c in token)
+        {
+            if (c is < '\x21' or > '\x7E')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Validates that <paramref name="rawUrl"/> is an absolute IPv4/localhost loopback http or https URI
+    /// without userinfo, query parameters, or fragments.
     /// </summary>
     public static bool TryNormalizeHttpUrl(string? rawUrl, out Uri? uri)
     {
@@ -125,7 +151,8 @@ public static class GatewayProtocol
             return false;
         }
 
-        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out Uri? parsed))
+        string trimmed = rawUrl.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? parsed))
         {
             return false;
         }
@@ -136,9 +163,31 @@ public static class GatewayProtocol
             return false;
         }
 
-        if (!parsed.IsLoopback)
+        if (parsed.Port is <= 0 or > 65535 ||
+            !string.IsNullOrEmpty(parsed.UserInfo) ||
+            !string.IsNullOrEmpty(parsed.Query) ||
+            !string.IsNullOrEmpty(parsed.Fragment) ||
+            parsed.AbsoluteUri.IndexOfAny(['?', '#']) >= 0 ||
+            trimmed.Contains('@'))
         {
             return false;
+        }
+
+        if (!parsed.IsLoopback ||
+            parsed.HostNameType == UriHostNameType.IPv6 ||
+            (!string.Equals(parsed.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (string.Equals(parsed.Host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            var builder = new UriBuilder(parsed)
+            {
+                Host = "127.0.0.1",
+            };
+            parsed = builder.Uri;
         }
 
         string normalized = parsed.AbsoluteUri.EndsWith('/') ? parsed.AbsoluteUri : parsed.AbsoluteUri + "/";

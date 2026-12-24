@@ -16,7 +16,8 @@ public readonly record struct HttpHeadReadResult(
     bool Closed,
     bool HeaderTooLarge,
     string HeaderText,
-    byte[] LeftoverBytes);
+    byte[] LeftoverBytes,
+    bool InvalidHead = false);
 
 /// <summary>
 /// Result of reading and decoding an HTTP request body.
@@ -72,6 +73,11 @@ public static class HttpWireCodec
                     }
 
                     int headEnd = termCheck + HeaderTerminator.Length;
+                    if (!Ascii.IsValid(snapshot.AsSpan(0, headEnd)))
+                    {
+                        return new HttpHeadReadResult(Closed: false, HeaderTooLarge: false, string.Empty, [], InvalidHead: true);
+                    }
+
                     string text = Encoding.ASCII.GetString(snapshot, 0, headEnd);
                     int snapshotTailLen = snapshot.Length - headEnd;
                     int unreadChunkTailLen = read - allowed;
@@ -95,6 +101,11 @@ public static class HttpWireCodec
                 if (rel >= 0)
                 {
                     int headEnd = searchStart + rel + HeaderTerminator.Length;
+                    if (!Ascii.IsValid(buf.AsSpan(0, headEnd)))
+                    {
+                        return new HttpHeadReadResult(Closed: false, HeaderTooLarge: false, string.Empty, [], InvalidHead: true);
+                    }
+
                     string headerText = Encoding.ASCII.GetString(buf, 0, headEnd);
                     int leftoverLen = totalLen - headEnd;
                     byte[] leftover = leftoverLen > 0 ? buf.AsSpan(headEnd, leftoverLen).ToArray() : [];
@@ -216,14 +227,19 @@ public static class HttpWireCodec
         }
     }
 
+    /// <summary>Default idle keep-alive timeout advertised to persistent HTTP/1.1 clients in seconds.</summary>
+    public const int DefaultKeepAliveTimeoutSeconds = 45;
+
     /// <summary>
     /// Writes an HTTP/1.1 JSON response with strict content headers and no CORS headers.
+    /// Coalesces the header block and payload into a single rented buffer write.
     /// </summary>
     public static async Task WriteResponseAsync(
         Stream stream,
         int status,
         byte[] payload,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool keepAlive = false)
     {
         string reason = status switch
         {
@@ -244,15 +260,34 @@ public static class HttpWireCodec
             _ => "Error",
         };
 
-        byte[] head = Encoding.ASCII.GetBytes(
+        string connectionHeaders = keepAlive
+            ? $"Connection: keep-alive\r\nKeep-Alive: timeout={DefaultKeepAliveTimeoutSeconds}\r\n\r\n"
+            : "Connection: close\r\n\r\n";
+
+        string headerText =
             $"HTTP/1.1 {status} {reason}\r\n" +
             "Content-Type: application/json; charset=utf-8\r\n" +
             $"Content-Length: {payload.Length}\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
-            "Connection: close\r\n\r\n");
+            connectionHeaders;
 
-        await stream.WriteAsync(head, ct).ConfigureAwait(false);
-        await stream.WriteAsync(payload, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        int headerByteCount = Encoding.ASCII.GetByteCount(headerText);
+        int totalLength = headerByteCount + payload.Length;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(totalLength);
+        try
+        {
+            int written = Encoding.ASCII.GetBytes(headerText, 0, headerText.Length, buffer, 0);
+            if (payload.Length > 0)
+            {
+                Buffer.BlockCopy(payload, 0, buffer, written, payload.Length);
+            }
+
+            await stream.WriteAsync(buffer.AsMemory(0, totalLength), ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 }

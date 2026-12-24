@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AutoCAD.Gateway.Contracts;
 using AutoCAD.McpServer.Tools;
 
 namespace AutoCAD.McpServer.Server;
@@ -111,14 +113,38 @@ internal sealed class CompoundDispatcher
             return resolveError!;
         }
 
-        if (!TryBindMethodArguments(targetTool!, suppliedParams, cancellationToken, out object?[]? args, out string? bindError))
+        return await InvokeActionAsync(
+            targetTool!,
+            suppliedParams,
+            _toolResolver,
+            cancellationToken,
+            includeCompoundHelpHint: true).ConfigureAwait(false);
+    }
+
+    internal static async Task<string> InvokeActionAsync(
+        ToolActionDescriptor targetTool,
+        IEnumerable<KeyValuePair<string, JsonElement>>? suppliedParams,
+        Func<Type, object> toolResolver,
+        CancellationToken cancellationToken = default,
+        bool includeCompoundHelpHint = true)
+    {
+        ArgumentNullException.ThrowIfNull(targetTool);
+        ArgumentNullException.ThrowIfNull(toolResolver);
+
+        if (!TryBindMethodArguments(
+                targetTool,
+                suppliedParams,
+                cancellationToken,
+                out object?[]? args,
+                out string? bindError,
+                includeCompoundHelpHint))
         {
             return CadFormat.Error(bindError!);
         }
 
-        object instance = _toolResolver(targetTool!.DeclaringType);
         try
         {
+            object instance = toolResolver(targetTool.DeclaringType);
             object? rawResult = targetTool.Method.Invoke(instance, args);
             return rawResult switch
             {
@@ -245,6 +271,12 @@ internal sealed class CompoundDispatcher
         if (value.ValueKind == JsonValueKind.String)
         {
             string rawJson = value.GetString() ?? string.Empty;
+            if (Encoding.UTF8.GetByteCount(rawJson) > GatewayProtocol.MaxBodyBytes)
+            {
+                error = $"'params' JSON string exceeds maximum permitted byte length ({GatewayProtocol.MaxBodyBytes} bytes).";
+                return false;
+            }
+
             try
             {
                 using var doc = JsonDocument.Parse(rawJson);
@@ -272,12 +304,13 @@ internal sealed class CompoundDispatcher
         return false;
     }
 
-    private static bool TryBindMethodArguments(
+    internal static bool TryBindMethodArguments(
         ToolActionDescriptor action,
-        Dictionary<string, JsonElement> suppliedParams,
+        IEnumerable<KeyValuePair<string, JsonElement>>? suppliedParams,
         CancellationToken cancellationToken,
         out object?[]? args,
-        out string? error)
+        out string? error,
+        bool includeCompoundHelpHint = true)
     {
         args = null;
         error = null;
@@ -285,26 +318,31 @@ internal sealed class CompoundDispatcher
         var boundByPosition = new JsonElement?[action.Parameters.Count];
         var unexpectedKeys = new List<string>();
 
-        foreach (KeyValuePair<string, JsonElement> kv in suppliedParams)
+        if (suppliedParams is not null)
         {
-            if (!action.ParametersByAcceptedName.TryGetValue(kv.Key, out ToolParameterDescriptor? paramDesc))
+            foreach (KeyValuePair<string, JsonElement> kv in suppliedParams)
             {
-                unexpectedKeys.Add(kv.Key);
-                continue;
-            }
+                if (!action.ParametersByAcceptedName.TryGetValue(kv.Key, out ToolParameterDescriptor? paramDesc))
+                {
+                    unexpectedKeys.Add(kv.Key);
+                    continue;
+                }
 
-            if (boundByPosition[paramDesc.Position].HasValue)
-            {
-                error = $"Duplicate parameter binding for '{paramDesc.CanonicalName}' on '{action.Name}'.";
-                return false;
-            }
+                if (boundByPosition[paramDesc.Position].HasValue)
+                {
+                    error = $"Duplicate parameter binding for '{paramDesc.CanonicalName}' on '{action.Name}'.";
+                    return false;
+                }
 
-            boundByPosition[paramDesc.Position] = kv.Value;
+                boundByPosition[paramDesc.Position] = kv.Value;
+            }
         }
 
         if (unexpectedKeys.Count > 0)
         {
-            error = $"Unexpected parameter(s) for '{action.Name}': {string.Join(", ", unexpectedKeys)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} to inspect valid parameters.";
+            error = includeCompoundHelpHint
+                ? $"Unexpected parameter(s) for '{action.Name}': {string.Join(", ", unexpectedKeys)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} to inspect valid parameters."
+                : $"Unexpected parameter(s) for '{action.Name}': {string.Join(", ", unexpectedKeys)}.";
             return false;
         }
 
@@ -343,7 +381,9 @@ internal sealed class CompoundDispatcher
 
         if (missingRequired.Count > 0)
         {
-            error = $"Missing required parameter(s) for '{action.Name}': {string.Join(", ", missingRequired)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} for schema.";
+            error = includeCompoundHelpHint
+                ? $"Missing required parameter(s) for '{action.Name}': {string.Join(", ", missingRequired)}. Call action='help' with params={{\"action\":\"{action.Name}\"}} for schema."
+                : $"Missing required parameter(s) for '{action.Name}': {string.Join(", ", missingRequired)}.";
             return false;
         }
 
@@ -390,17 +430,25 @@ internal sealed class CompoundDispatcher
                 return true;
             }
 
-            if (paramDesc.AcceptScalarAsString &&
-                val.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
+            if (paramDesc.AcceptScalarAsString)
             {
-                if (val.ValueKind == JsonValueKind.Number && (!val.TryGetDouble(out double numVal) || !double.IsFinite(numVal)))
+                if (val.ValueKind == JsonValueKind.Number)
                 {
-                    error = $"Parameter '{paramDesc.CanonicalName}' expects a finite number.";
-                    return false;
+                    if (!val.TryGetDouble(out double numVal) || !double.IsFinite(numVal))
+                    {
+                        error = $"Parameter '{paramDesc.CanonicalName}' expects a finite number.";
+                        return false;
+                    }
+
+                    value = val.GetRawText();
+                    return true;
                 }
 
-                value = val.GetRawText();
-                return true;
+                if (paramDesc.AcceptBooleanAsString && val.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    value = val.GetRawText();
+                    return true;
+                }
             }
 
             if (paramDesc.StructuredJson == StructuredJsonKind.Array && val.ValueKind == JsonValueKind.Array)
@@ -415,10 +463,12 @@ internal sealed class CompoundDispatcher
                 return true;
             }
 
-            error = paramDesc.StructuredJson switch
+            error = (paramDesc.StructuredJson, paramDesc.AcceptScalarAsString, paramDesc.AcceptBooleanAsString) switch
             {
-                StructuredJsonKind.Array => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON array, got {val.ValueKind}.",
-                StructuredJsonKind.Object => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON object, got {val.ValueKind}.",
+                (StructuredJsonKind.Array, _, _) => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON array, got {val.ValueKind}.",
+                (StructuredJsonKind.Object, _, _) => $"Parameter '{paramDesc.CanonicalName}' expects a string or JSON object, got {val.ValueKind}.",
+                (_, true, true) => $"Parameter '{paramDesc.CanonicalName}' expects a string, number, or boolean, got {val.ValueKind}.",
+                (_, true, false) => $"Parameter '{paramDesc.CanonicalName}' expects a string or number, got {val.ValueKind}.",
                 _ => $"Parameter '{paramDesc.CanonicalName}' expects a string, got {val.ValueKind}.",
             };
             return false;

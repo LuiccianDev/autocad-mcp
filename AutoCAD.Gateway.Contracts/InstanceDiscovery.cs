@@ -5,6 +5,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
@@ -24,8 +27,167 @@ public static class InstanceDiscovery
         WriteIndented = true,
     };
 
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private const UnixFileMode OwnerOnlyDirectoryMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+
+    private const UnixFileMode OwnerOnlyFileMode =
+        UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
     private static bool IsReparsePoint(FileSystemInfo info) =>
-        (info.Attributes & FileAttributes.ReparsePoint) != 0;
+        info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0;
+
+    private static bool IsPathReparsePoint(string path)
+    {
+        try
+        {
+            FileAttributes attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (FileNotFoundException)
+        {
+            // Path may not exist or may be a broken symlink; fall through to ResolveLinkTarget.
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+
+        try
+        {
+            return File.ResolveLinkTarget(path, returnFinalTarget: false) is not null;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    private static bool HasReparsePointInPath(string path)
+    {
+        string fullPath = Path.GetFullPath(path);
+        string? root = Path.GetPathRoot(fullPath);
+        string current = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        while (!string.IsNullOrEmpty(current) &&
+               !string.Equals(current, root?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+        {
+            if (IsPathReparsePoint(current))
+            {
+                return true;
+            }
+
+            string? parent = Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            current = parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        return false;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static DirectorySecurity BuildOwnerOnlyDirectorySecurity()
+    {
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+        if (currentUser is not null)
+        {
+            security.AddAccessRule(new FileSystemAccessRule(
+                currentUser,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        }
+
+        return security;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileSecurity BuildOwnerOnlyFileSecurity()
+    {
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+        if (currentUser is not null)
+        {
+            security.AddAccessRule(new FileSystemAccessRule(
+                currentUser,
+                FileSystemRights.FullControl,
+                AccessControlType.Allow));
+        }
+
+        return security;
+    }
+
+    private static FileStream CreateSecureTempFile(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return new FileInfo(path).Create(
+                FileMode.CreateNew,
+                FileSystemRights.Write,
+                FileShare.None,
+                bufferSize: 4096,
+                FileOptions.None,
+                BuildOwnerOnlyFileSecurity());
+        }
+
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            UnixCreateMode = OwnerOnlyFileMode,
+        };
+        return new FileStream(path, options);
+    }
+
+    private static DirectoryInfo EnsureSecureDirectory(string dir)
+    {
+        if (HasReparsePointInPath(dir))
+        {
+            throw new IOException($"Instance discovery directory '{dir}' or an ancestor cannot be a symbolic link or junction.");
+        }
+
+        DirectoryInfo dirInfo;
+        if (OperatingSystem.IsWindows())
+        {
+            DirectorySecurity security = BuildOwnerOnlyDirectorySecurity();
+            dirInfo = Directory.Exists(dir)
+                ? new DirectoryInfo(dir)
+                : FileSystemAclExtensions.CreateDirectory(security, dir);
+
+            if (IsReparsePoint(dirInfo))
+            {
+                throw new IOException($"Instance discovery directory '{dir}' cannot be a symbolic link or junction.");
+            }
+
+            FileSystemAclExtensions.SetAccessControl(dirInfo, security);
+        }
+        else
+        {
+            dirInfo = Directory.CreateDirectory(dir, OwnerOnlyDirectoryMode);
+            if (IsReparsePoint(dirInfo))
+            {
+                throw new IOException($"Instance discovery directory '{dir}' cannot be a symbolic link or junction.");
+            }
+
+            File.SetUnixFileMode(dir, OwnerOnlyDirectoryMode);
+        }
+
+        return dirInfo;
+    }
 
     /// <summary>Returns the instance descriptor file path for a given process id.</summary>
     public static string GetInstanceFilePath(int pid, string? directory = null)
@@ -54,28 +216,37 @@ public static class InstanceDiscovery
         }
 
         string dir = ResolveDir(directory);
-        var dirInfo = Directory.CreateDirectory(dir);
-        if (IsReparsePoint(dirInfo))
-        {
-            throw new IOException($"Instance discovery directory '{dir}' cannot be a symbolic link or junction.");
-        }
+        EnsureSecureDirectory(dir);
 
         PruneDeadInstances(dir, descriptor.Pid, isProcessAlive);
 
         string target = Path.Combine(dir, $"{descriptor.Pid}.json");
         string temp = Path.Combine(dir, $".{descriptor.Pid}.{Guid.NewGuid():N}.tmp");
-        string json = JsonSerializer.Serialize(descriptor, JsonOptions);
+        byte[] payload = Utf8NoBom.GetBytes(JsonSerializer.Serialize(descriptor, JsonOptions));
 
         try
         {
-            File.WriteAllText(temp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            using (FileStream fs = CreateSecureTempFile(temp))
+            {
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush();
+            }
+
+            // On Windows, File.Move(..., overwrite: true) is not atomic against a concurrent
+            // reparse-point swap of target; owner-only directory ACLs prevent untrusted local
+            // modification while this check rejects any pre-existing reparse point at target.
+            if (IsPathReparsePoint(target))
+            {
+                throw new IOException($"Instance descriptor target '{target}' cannot be a symbolic link or reparse point.");
+            }
+
             File.Move(temp, target, overwrite: true);
         }
         finally
         {
             try
             {
-                if (File.Exists(temp))
+                if (File.Exists(temp) && !IsPathReparsePoint(temp))
                 {
                     File.Delete(temp);
                 }
@@ -94,7 +265,18 @@ public static class InstanceDiscovery
     {
         try
         {
-            string path = GetInstanceFilePath(pid, directory);
+            string dir = ResolveDir(directory);
+            if (HasReparsePointInPath(dir))
+            {
+                return;
+            }
+
+            string path = Path.Combine(dir, $"{pid}.json");
+            if (IsPathReparsePoint(path))
+            {
+                return;
+            }
+
             if (File.Exists(path))
             {
                 File.Delete(path);
@@ -116,7 +298,7 @@ public static class InstanceDiscovery
     {
         string dir = ResolveDir(directory);
         var dirInfo = new DirectoryInfo(dir);
-        if (!dirInfo.Exists || IsReparsePoint(dirInfo))
+        if (!dirInfo.Exists || HasReparsePointInPath(dir))
         {
             return 0;
         }
@@ -127,7 +309,7 @@ public static class InstanceDiscovery
         foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
         {
             string stem = Path.GetFileNameWithoutExtension(file);
-            if (!int.TryParse(stem, out int pid))
+            if (!TryParsePidStem(stem, out int pid))
             {
                 continue;
             }
@@ -185,13 +367,57 @@ public static class InstanceDiscovery
         return live.FirstOrDefault(d => d.Port == port);
     }
 
+    internal static bool TryReadBoundedUtf8(Stream stream, int maxBytes, out string content)
+    {
+        content = string.Empty;
+        byte[] buffer = new byte[maxBytes + 1];
+        int totalRead = 0;
+
+        while (totalRead < buffer.Length)
+        {
+            int read = stream.Read(buffer, totalRead, buffer.Length - totalRead);
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+        }
+
+        if (totalRead > maxBytes)
+        {
+            return false;
+        }
+
+        int offset = 0;
+        if (totalRead >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+        {
+            offset = 3;
+        }
+
+        content = Utf8NoBom.GetString(buffer, offset, totalRead - offset);
+        return true;
+    }
+
+    private static bool TryReadBoundedUtf8(string path, int maxBytes, out string content)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.ReadWrite | FileShare.Delete,
+        };
+        using var fs = new FileStream(path, options);
+        return TryReadBoundedUtf8(fs, maxBytes, out content);
+    }
+
     private static List<InstanceDescriptor> EnumerateLiveDescriptors(
         string? directory,
         Func<int, bool>? isProcessAlive)
     {
         string dir = ResolveDir(directory);
         var dirInfo = new DirectoryInfo(dir);
-        if (!dirInfo.Exists || IsReparsePoint(dirInfo))
+        if (!dirInfo.Exists || HasReparsePointInPath(dir))
         {
             return [];
         }
@@ -202,7 +428,7 @@ public static class InstanceDiscovery
         foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
         {
             string stem = Path.GetFileNameWithoutExtension(file);
-            if (!int.TryParse(stem, out int pid) || !probe(pid))
+            if (!TryParsePidStem(stem, out int pid) || !probe(pid))
             {
                 continue;
             }
@@ -215,9 +441,13 @@ public static class InstanceDiscovery
                     continue;
                 }
 
-                string raw = File.ReadAllText(file, Encoding.UTF8);
+                if (!TryReadBoundedUtf8(file, (int)MaxDescriptorBytes, out string raw))
+                {
+                    continue;
+                }
+
                 var desc = JsonSerializer.Deserialize<InstanceDescriptor>(raw);
-                if (desc == null || desc.Pid != pid || desc.Port is <= 0 or > 65535 || string.IsNullOrEmpty(desc.Token))
+                if (desc == null || desc.Pid != pid || desc.Port is <= 0 or > 65535 || !GatewayProtocol.IsValidToken(desc.Token))
                 {
                     continue;
                 }
@@ -243,6 +473,25 @@ public static class InstanceDiscovery
         }
 
         return candidates.OrderByDescending(c => c.Timestamp).Select(c => c.Descriptor).ToList();
+    }
+
+    private static bool TryParsePidStem(string stem, out int pid)
+    {
+        pid = 0;
+        if (string.IsNullOrEmpty(stem))
+        {
+            return false;
+        }
+
+        foreach (char ch in stem)
+        {
+            if (ch is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+
+        return int.TryParse(stem, NumberStyles.None, CultureInfo.InvariantCulture, out pid) && pid > 0;
     }
 
     private static string ResolveDir(string? directory) =>

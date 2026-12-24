@@ -70,7 +70,7 @@ public static class Acad
         {
             throw new AcadGatewayException(
                 "edit_guard",
-                $"Drawing '{doc.Name}' is protected by Edit Guard. Use new_drawing or allow_edit_document before mutating it.");
+                $"Drawing '{doc.Name}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD or create a new drawing with new_drawing before mutating it.");
         }
 
         if (expectedRevision.HasValue && expectedRevision.Value != session.Revision)

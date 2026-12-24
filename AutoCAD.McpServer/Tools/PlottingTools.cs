@@ -87,9 +87,9 @@ public sealed class PlottingTools
             return CadFormat.Error("'orientation' must be 'landscape' or 'portrait'.");
         }
 
-        if (string.IsNullOrWhiteSpace(plotDevice) || CadFormat.HasControlChars(plotDevice))
+        if (!SecurityPolicy.IsSafePlotDeviceName(plotDevice))
         {
-            return CadFormat.Error("'plotDevice' must be a non-empty plotter configuration name without control characters.");
+            return CadFormat.Error("'plotDevice' must be a safe plotter configuration or local printer name without path separators, UNC prefixes, drive specifiers, or wildcards.");
         }
 
         string payload = JsonSerializer.Serialize(new
@@ -275,7 +275,9 @@ public sealed class PlottingTools
         string? paperSize = null,
         string? orientation = null,
         long? expectedRevision = null,
-        string? document = null)
+        string? document = null,
+        bool overwrite = false,
+        bool createDirectories = false)
     {
         if (!PlottingPolicy.TryValidatePaperLayoutName(layoutName, out string cleanLayout, out string? layoutErr))
         {
@@ -319,6 +321,8 @@ public sealed class PlottingTools
             plot_style = plotStyle.Trim(),
             paper_size = cleanPaper,
             orientation = cleanOrientation,
+            overwrite,
+            create_directories = createDirectories,
             expected_revision = expectedRevision,
             document,
         });

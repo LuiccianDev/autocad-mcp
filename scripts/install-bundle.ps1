@@ -54,12 +54,16 @@ function Test-BundleUnlocked {
     }
 
     $lockedFiles = @()
-    Get-ChildItem -Path $BundlePath -Filter "*.dll" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+    $dllFiles = @(Get-ChildItem -Path $BundlePath -Filter "*.dll" -Recurse -File -ErrorAction SilentlyContinue)
+    foreach ($dll in $dllFiles) {
+        if ($null -eq $dll) {
+            continue
+        }
         try {
-            $fs = [System.IO.File]::Open($_.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $fs = [System.IO.File]::Open($dll.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
             $fs.Dispose()
         } catch {
-            $lockedFiles += $_.FullName
+            $lockedFiles += $dll.FullName
         }
     }
 
@@ -138,7 +142,9 @@ $commandNames = @(
     "AI_SHOW_CONFIG",
     "AI_SET_TOKEN",
     "AI_GENERATE_TOKEN",
-    "AI_EDIT_GUARD"
+    "AI_ALLOW_EDIT",
+    "AI_EDIT_GUARD",
+    "AI_RESTRICTED_MODE"
 )
 
 try {

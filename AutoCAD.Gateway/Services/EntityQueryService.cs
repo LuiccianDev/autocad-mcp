@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Runtime;
 using AutoCAD.Gateway.Contracts;
 using AutoCAD.Gateway.Core;
 
@@ -41,6 +42,8 @@ public static class EntityQueryService
             1,
             SecurityPolicy.MaxQueryLimit);
         string? cursor = DatabaseHelpers.GetStringOpt(root, "cursor");
+        bool includeTotal = DatabaseHelpers.GetBoolOpt(root, "include_total") ?? true;
+        bool hasTextFilter = !string.IsNullOrWhiteSpace(textContains);
 
         string fingerprint = BuildFingerprint(space, typesFilter, layersFilter, bbox, textContains);
 
@@ -67,12 +70,23 @@ public static class EntityQueryService
                 _ => new[] { (BlockTableRecord.ModelSpace, "model"), (BlockTableRecord.PaperSpace, "paper") },
             };
 
+            RXClass entityClass = DatabaseHelpers.EntityRxClass;
+            RXClass? dbTextClass = hasTextFilter ? DatabaseHelpers.DBTextRxClass : null;
+            RXClass? mTextClass = hasTextFilter ? DatabaseHelpers.MTextRxClass : null;
+            RXClass? blockRefClass = hasTextFilter ? DatabaseHelpers.BlockReferenceRxClass : null;
+
             var bt = (BlockTable)ctx.Tr.GetObject(ctx.Db.BlockTableId, OpenMode.ForRead);
             var matchedItems = new List<object>();
             int totalMatched = 0;
+            bool stopScanning = false;
 
             foreach (var (btrName, spaceLabel) in spacesToScan)
             {
+                if (stopScanning)
+                {
+                    break;
+                }
+
                 var btr = (BlockTableRecord)ctx.Tr.GetObject(bt[btrName], OpenMode.ForRead);
                 foreach (ObjectId id in btr)
                 {
@@ -81,13 +95,48 @@ public static class EntityQueryService
                         continue;
                     }
 
+                    RXClass? rxClass = id.ObjectClass;
+                    if (rxClass is not null)
+                    {
+                        if (!rxClass.IsDerivedFrom(entityClass))
+                        {
+                            continue;
+                        }
+
+                        if (hasTextFilter &&
+                            !rxClass.IsDerivedFrom(dbTextClass!) &&
+                            !rxClass.IsDerivedFrom(mTextClass!) &&
+                            !rxClass.IsDerivedFrom(blockRefClass!))
+                        {
+                            continue;
+                        }
+
+                        if (typesFilter is not null)
+                        {
+                            string? dxfName = rxClass.DxfName;
+                            if (!string.IsNullOrEmpty(dxfName) &&
+                                !typesFilter.Contains(dxfName) &&
+                                DatabaseHelpers.TryGetCachedClrTypeName(rxClass, out string? cachedClrName) &&
+                                !typesFilter.Contains(cachedClrName))
+                            {
+                                continue;
+                            }
+                        }
+                    }
+
                     if (ctx.Tr.GetObject(id, OpenMode.ForRead, false) is not Entity ent)
                     {
                         continue;
                     }
 
-                    string dxfType = ent.GetRXClass().DxfName ?? ent.GetType().Name.ToUpperInvariant();
-                    string clrType = ent.GetType().Name.ToUpperInvariant();
+                    string clrName = ent.GetType().Name;
+                    if (rxClass is not null)
+                    {
+                        DatabaseHelpers.CacheClrTypeName(rxClass, clrName);
+                    }
+
+                    string dxfType = ent.GetRXClass().DxfName ?? clrName.ToUpperInvariant();
+                    string clrType = clrName.ToUpperInvariant();
 
                     if (typesFilter is not null && !typesFilter.Contains(dxfType) && !typesFilter.Contains(clrType))
                     {
@@ -99,14 +148,15 @@ public static class EntityQueryService
                         continue;
                     }
 
-                    if (!string.IsNullOrWhiteSpace(textContains) && !MatchesText(ctx.Tr, ent, textContains))
+                    if (hasTextFilter && !MatchesText(ctx.Tr, ent, textContains!))
                     {
                         continue;
                     }
 
-                    double[]? extents = DatabaseHelpers.TryGetExtentsArray(ent);
+                    double[]? extents = null;
                     if (bbox is not null)
                     {
+                        extents = DatabaseHelpers.TryGetExtentsArray(ent);
                         if (extents is null || !SecurityPolicy.IntersectsBbox(
                             extents[0], extents[1], extents[2], extents[3],
                             bbox[0], bbox[1], bbox[2], bbox[3]))
@@ -117,14 +167,21 @@ public static class EntityQueryService
 
                     if (totalMatched >= offset && matchedItems.Count < limit)
                     {
+                        extents ??= DatabaseHelpers.TryGetExtentsArray(ent);
                         matchedItems.Add(BuildSummary(ctx.Tr, ent, dxfType, spaceLabel, extents));
                     }
 
                     totalMatched++;
+
+                    if (!includeTotal && matchedItems.Count >= limit && totalMatched > offset + matchedItems.Count)
+                    {
+                        stopScanning = true;
+                        break;
+                    }
                 }
             }
 
-            bool hasMore = offset + matchedItems.Count < totalMatched;
+            bool hasMore = stopScanning || offset + matchedItems.Count < totalMatched;
             string? nextCursor = hasMore
                 ? CursorCodec.Create(ctx.Session.Id, ctx.Session.Revision, offset + matchedItems.Count, fingerprint)
                 : null;
@@ -137,7 +194,7 @@ public static class EntityQueryService
                 revision = ctx.Session.Revision,
                 offset,
                 count = matchedItems.Count,
-                total_matched = totalMatched,
+                total_matched = includeTotal ? (int?)totalMatched : null,
                 has_more = hasMore,
                 next_cursor = nextCursor,
                 entities = matchedItems,

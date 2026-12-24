@@ -69,12 +69,13 @@ flowchart TD
 
 ---
 
-## 3. Transport, Discovery & Security (`v2.5.0+`)
+## 3. Transport, Discovery & Security (`v2.7.0`)
 
-- **Loopback `TcpListener` + `{pid}.json` Discovery:** `HttpGatewayServer` binds strictly to `127.0.0.1` on an ephemeral or configured port and writes a per-session `{pid}.json` discovery file. Both `AutoCADGatewayClient` (.NET) and `client.py` (Python) auto-discover active sessions without requiring hardcoded ports.
-- **`HttpRequestGuard` & `HttpWireCodec`:** Enforces constant-time `X-Gateway-Token` comparison, strict `Host` validation, `Origin`/`Referer`/`Sec-Fetch-*` CSRF rejection, and fixed `Content-Length` framing.
-- **`DocumentSessionManager` (Edit Guard & Optimistic Concurrency):** Tracks per-document session IDs, monotonic database mutation revisions, and `IsManaged` flags so pre-existing user drawings are protected until authorized via `allow_edit_document` or `AI_EDIT_GUARD`.
-- **Standardized Gateway Envelope:** `RequestRouter` wraps responses with `ok`, `status`, and `duration_ms`, plus structured `error.hint` diagnostics.
+- **Loopback `TcpListener`, HTTP/1.1 Keep-Alive & `{pid}.json` Discovery:** `HttpGatewayServer` binds strictly to `127.0.0.1` on an ephemeral or configured port and writes an owner-only `{pid}.json` discovery file verified against reparse points and OS process start time (PID reuse protection). Both `AutoCADGatewayClient` (.NET) and `client.py` (Python) canonicalize `localhost` to `127.0.0.1`, fail closed on invalid endpoint/token configuration (`config_error`), and use HTTP/1.1 keep-alive (`45s` idle timeout). Python discovery is lazy, async, and cached (`30s` TTL with dead-PID caching).
+- **Concurrency Caps & Pressure Shedding:** `HttpGatewayServer` bounds concurrent sockets (`MaxConcurrentConnections = 32`, returning `503 service_unavailable` when saturated) and sheds idle keep-alive sockets once fewer than `KeepAliveReserveSlots = 4` slots remain so idle pools cannot starve active callers.
+- **`HttpRequestGuard`, `HttpWireCodec` & Shared Budgets:** Enforces constant-time `X-Gateway-Token` comparison, strict `Host` validation, `Origin`/`Referer`/`Sec-Fetch-*` CSRF rejection, fixed `Content-Length` framing, non-ASCII head rejection (`400`), queue caps (`MaxMainThreadQueueDepth = 256`, `MaxCommandQueueDepth = 64`, `503 queue_full`), execute command cap (`64 KiB`), geometry vertex cap (`10,000`), table bounds, `16 MiB` JSON/HTTP response caps, context scan caps (`50,000` entities; `2,000` layers/texts/blocks), and LISP nesting depth limit (`64`) with lexically bound callbacks.
+- **`DocumentSessionManager` (Edit Guard, Restricted Mode & Optimistic Concurrency):** Tracks per-document session IDs, monotonic database mutation revisions, and `IsManaged` flags. Both Edit Guard and Restricted Mode default to **enabled** (`AUTOCAD_GATEWAY_EDIT_GUARD=0` / `AUTOCAD_GATEWAY_RESTRICTED_MODE=0` to opt out). Pre-existing drawings are protected until the local AutoCAD operator unlocks them via `AI_ALLOW_EDIT` (or creates a managed drawing with `new_drawing`); `POST /session/allow-edit` only permits revocation (`allow=false`) over HTTP and rejects `allow=true` with `403 edit_guard_console_only`. Document lifecycle mutations enforce Edit Guard, Restricted Mode, and explicit `overwrite` / `create_directories` opt-ins. Raw `/execute` blocks `AI_*` Gateway control commands with `403 blocked_command` even when Restricted Mode is disabled, and `LispBridge` omits `(vl-load-com)` unless `AUTOCAD_GATEWAY_ALLOW_LISP_COM=1`.
+- **Standardized Gateway Envelope & Timeouts:** `RequestRouter` wraps responses with `ok`, `status`, and `duration_ms`, plus structured `error.hint` diagnostics. Clients apply a `10s` headroom over Gateway deadlines and normalize request timeouts to `timeout`.
 
 ---
 
@@ -116,7 +117,9 @@ sequenceDiagram
 - **Drafting, Blocks & Layers:** `DraftingService`, `RasterImageService`, `BlockService`, `LayerService`.
 - **Plotting & Layouts:** `LayoutService`, `ViewportService`, `TitleBlockBuilder`, `PlottingService` (silent synchronous `PlotEngine` with `BACKGROUNDPLOT=0`).
 - **Documents & AutoLISP:** `DocumentControlService`, `LispBridge`.
-- **Shared Contracts (`AutoCAD.Gateway.Contracts`):** `GatewayProtocol`, `GatewayToolCatalog`, `LineWeightPolicy`, `DwgVersionPolicy`, `PlottingPolicy`, `OutputFormat`, `ToolAnnotationPolicy`, `SecurityPolicy`.
+- **Shared Contracts (`AutoCAD.Gateway.Contracts`):** `GatewayProtocol`, `GatewayToolCatalog`, `LineWeightPolicy`, `DwgVersionPolicy`, `PlottingPolicy`, `OutputFormat`, `ToolAnnotationPolicy`, `GatewayIoHelpers`, `WakeCoalescer`, `CommandLineState`, `SecurityPolicy`.
+- **Off-UI-Thread I/O & Batch Efficiency:** `POST /batch` executes inside a single ObjectARX transaction with symbol-table caching; context scans pre-filter by `RXClass`/`ObjectClass` and defer extents computation; `GatewayIoHelpers` offloads screenshot encoding (`PrintWindow`) and pre-save/pre-plot filesystem probes (`overwrite`, `create_directories`, reparse checks, lock probes) off the AutoCAD UI thread; and `PlottingService` temporarily activates inactive layouts before `PlotInfoValidator.Validate` and falls back to `DWG To PDF.pc3` on non-PDF printers.
+- **Direct .NET MCP Adapter:** `CatalogDirectMcpServerTool` routes direct `core`/`granular` tools through the shared catalog with scalar `anyOf` schema precision.
 
 ### MCP Output Protocol (`McpResultAdapter` / `mcp_result.py`)
 - **`AUTOCAD_MCP_OUTPUT_FORMAT=compact` (default):** Emits token-reduced tabular/key-value summaries in `content[0].text` paired with full JSON in `structuredContent`.

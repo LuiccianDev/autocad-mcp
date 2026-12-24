@@ -326,9 +326,9 @@ public static class DraftingService
 
         double scale = DatabaseHelpers.GetFiniteDoubleOpt(root, "scale") ?? 1.0;
         double angleDeg = DatabaseHelpers.GetFiniteDoubleOpt(root, "angle") ?? 0.0;
-        if (scale <= 0)
+        if (!SecurityPolicy.IsSafeHatchScale(pattern, scale, 0, 0, out string? scaleErr))
         {
-            throw new AcadGatewayException("bad_argument", "Hatch scale must be greater than zero.");
+            throw new AcadGatewayException("bad_argument", scaleErr ?? "Invalid hatch scale.");
         }
 
         bool hasHandles = root.TryGetProperty("handles", out JsonElement handlesEl) && handlesEl.ValueKind != JsonValueKind.Null;
@@ -360,12 +360,30 @@ public static class DraftingService
         }
 
         List<Point2d>? polyPts = hasPoints ? ReadPoint2dLoop(ptsEl) : null;
+        if (polyPts is not null)
+        {
+            (double polyWidth, double polyHeight) = ComputePoint2dSpan(polyPts);
+            if (!SecurityPolicy.IsSafeHatchScale(pattern, scale, polyWidth, polyHeight, out string? polyScaleErr))
+            {
+                throw new AcadGatewayException("bad_argument", polyScaleErr ?? "Hatch pattern density exceeds safe limits.");
+            }
+        }
+
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
         return Acad.Write(ctx =>
         {
             var loopIds = hasHandles ? DatabaseHelpers.ResolveHandles(ctx.Db, root) : null;
+            if (loopIds is not null)
+            {
+                (double loopWidth, double loopHeight) = ComputeBoundaryExtentsSpan(ctx.Tr, loopIds);
+                if (!SecurityPolicy.IsSafeHatchScale(pattern, scale, loopWidth, loopHeight, out string? loopScaleErr))
+                {
+                    throw new AcadGatewayException("bad_argument", loopScaleErr ?? "Hatch pattern density exceeds safe limits.");
+                }
+            }
+
             BlockTableRecord space = DatabaseHelpers.OpenSpace(ctx.Db, ctx.Tr, DatabaseHelpers.GetStringOpt(root, "space"), OpenMode.ForWrite);
 
             Hatch hatch = DatabaseHelpers.CreateAndAppend(
@@ -597,6 +615,61 @@ public static class DraftingService
         }
 
         return result;
+    }
+
+    private static (double Width, double Height) ComputePoint2dSpan(List<Point2d> points)
+    {
+        if (points.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        double minX = points[0].X;
+        double maxX = points[0].X;
+        double minY = points[0].Y;
+        double maxY = points[0].Y;
+        for (int i = 1; i < points.Count; i++)
+        {
+            Point2d pt = points[i];
+            if (pt.X < minX) minX = pt.X;
+            if (pt.X > maxX) maxX = pt.X;
+            if (pt.Y < minY) minY = pt.Y;
+            if (pt.Y > maxY) maxY = pt.Y;
+        }
+
+        return (maxX - minX, maxY - minY);
+    }
+
+    private static (double Width, double Height) ComputeBoundaryExtentsSpan(Transaction tr, List<ObjectId> loopIds)
+    {
+        double minX = double.PositiveInfinity;
+        double minY = double.PositiveInfinity;
+        double maxX = double.NegativeInfinity;
+        double maxY = double.NegativeInfinity;
+        bool hasAny = false;
+
+        foreach (ObjectId lid in loopIds)
+        {
+            if (tr.GetObject(lid, OpenMode.ForRead, false) is Entity ent)
+            {
+                double[]? ext = DatabaseHelpers.TryGetExtentsArray(ent);
+                if (ext is not null)
+                {
+                    if (ext[0] < minX) minX = ext[0];
+                    if (ext[1] < minY) minY = ext[1];
+                    if (ext[2] > maxX) maxX = ext[2];
+                    if (ext[3] > maxY) maxY = ext[3];
+                    hasAny = true;
+                }
+            }
+        }
+
+        if (!hasAny)
+        {
+            return (0, 0);
+        }
+
+        return (Math.Max(0, maxX - minX), Math.Max(0, maxY - minY));
     }
 
     private static List<string>? ReadStringArrayOpt(JsonElement root, string name, int maxItems)

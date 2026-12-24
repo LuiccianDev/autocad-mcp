@@ -53,19 +53,55 @@ public static class DocumentControlService
         });
     }
 
-    /// <summary>Queues <c>Ctrl+C</c> cancellation sequences and reads updated command-line state after one idle yield.</summary>
-    public static async Task<string> CancelCommandAsync()
+    /// <summary>
+    /// Cancels any active command on the active document via <c>Ctrl+C</c> and reports updated command-line state.
+    /// Returns in a single main-thread hop without sending escape characters when the editor is already idle.
+    /// </summary>
+    public static async Task<string> CancelCommandAsync(string? body = null)
     {
-        string docName = await MainThread.InvokeAsync(() =>
+        if (DocumentSessionManager.RestrictedExecutionEnabled)
+        {
+            GuardDecision restrictedDecision = SecurityPolicy.EvaluateCancelCommandGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                restrictedModeEnabled: true,
+                isManaged: false,
+                isReadOnly: false);
+            if (!restrictedDecision.Allowed)
+            {
+                throw new AcadGatewayException(restrictedDecision.ErrorCode!, restrictedDecision.ErrorMessage!);
+            }
+        }
+
+        string? documentName = null;
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            JsonElement root = DatabaseHelpers.ParseJsonObject(body);
+            documentName = DatabaseHelpers.GetStringOpt(root, "document");
+        }
+
+        var (docName, active, names, wasIdle) = await MainThread.InvokeAsync(() =>
         {
             Document doc = Acad.ActiveDocument;
+            Acad.EnsureActiveDocument(doc, documentName, "cancel_command");
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
+            Acad.ValidateWritable(doc, session, requireIdle: false);
+
+            var (cmdActive, cmdNames) = Acad.ReadCommandState();
+            if (cmdActive == 0 && doc.Editor.IsQuiescent)
+            {
+                return (doc.Name, cmdActive, cmdNames, true);
+            }
             doc.SendStringToExecute("\x03\x03", true, false, false);
-            return doc.Name;
+            return (doc.Name, cmdActive, cmdNames, false);
         }).ConfigureAwait(false);
 
-        // Allow AutoCAD one command-loop pass to process the queued ^C^C before sampling CMDACTIVE.
-        await Task.Delay(50).ConfigureAwait(false);
-        var (active, names) = await MainThread.InvokeAsync(Acad.ReadCommandState).ConfigureAwait(false);
+        if (!wasIdle)
+        {
+            // Allow AutoCAD one command-loop pass to process the queued ^C^C before sampling CMDACTIVE.
+            await Task.Delay(50).ConfigureAwait(false);
+            (active, names) = await MainThread.InvokeAsync(Acad.ReadCommandState).ConfigureAwait(false);
+        }
+
         CommandLineState? cmdState = CommandLineState.FromSystemVariables(active, names);
 
         return JsonSerializer.Serialize(new
@@ -80,21 +116,28 @@ public static class DocumentControlService
         }, GatewayProtocol.WireJsonOptions);
     }
 
-    /// <summary>Marks an existing open document as managed so mutations succeed when Edit Guard is active.</summary>
+    /// <summary>
+    /// Revokes Edit Guard management on an open document over HTTP (<c>allow=false</c>).
+    /// Unlocking a drawing (<c>allow=true</c>) is restricted to the local AutoCAD console command <c>AI_ALLOW_EDIT</c>.
+    /// </summary>
     public static Task<string> AllowEditDocumentAsync(string body)
     {
         JsonElement root = string.IsNullOrWhiteSpace(body) ? default : DatabaseHelpers.ParseJsonObject(body);
         string? documentName = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetStringOpt(root, "document") : null;
         bool allow = root.ValueKind == JsonValueKind.Object ? (DatabaseHelpers.GetBoolOpt(root, "allow") ?? true) : true;
 
+        if (allow)
+        {
+            throw new AcadGatewayException(
+                "edit_guard_console_only",
+                "Enabling Edit Guard write access over HTTP is disabled. Run AI_ALLOW_EDIT in AutoCAD or create a new drawing with new_drawing.");
+        }
+
         return MainThread.InvokeAsync(() =>
         {
             Document doc = Acad.ResolveDocument(documentName);
-            DocumentSession session = DocumentSessionManager.GetOrCreate(doc, markManaged: allow);
-            if (!allow)
-            {
-                session.IsManaged = false;
-            }
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc, markManaged: false);
+            session.IsManaged = false;
 
             return JsonSerializer.Serialize(new
             {
@@ -161,7 +204,28 @@ public static class DocumentControlService
     {
         JsonElement root = DatabaseHelpers.ParseJsonObject(body);
         string rawPath = DatabaseHelpers.GetRequiredString(root, "file_path");
-        bool readOnly = DatabaseHelpers.GetBoolOpt(root, "read_only") ?? false;
+        bool? requestedReadOnly = DatabaseHelpers.GetBoolOpt(root, "read_only");
+        bool readOnly = SecurityPolicy.ResolveOpenReadOnly(
+            requestedReadOnly,
+            DocumentSessionManager.EditGuardEnabled,
+            DocumentSessionManager.RestrictedExecutionEnabled);
+
+        if (DocumentSessionManager.RestrictedExecutionEnabled && !readOnly)
+        {
+            GuardDecision restrictedModeDecision = SecurityPolicy.EvaluateOpenDrawingGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                restrictedModeEnabled: true,
+                effectiveReadOnly: false,
+                hasActiveDocument: false,
+                activeIsManaged: true,
+                alreadyOpen: false,
+                targetIsManaged: false,
+                isSameDocument: false);
+            if (!restrictedModeDecision.Allowed)
+            {
+                throw new AcadGatewayException(restrictedModeDecision.ErrorCode!, restrictedModeDecision.ErrorMessage!);
+            }
+        }
 
         if (!SecurityPolicy.ValidateLocalFilePath(rawPath, out string normalized, out string? pathErr, ".dwg"))
         {
@@ -177,7 +241,32 @@ public static class DocumentControlService
 
         return MainThread.InvokeAsync(() =>
         {
+            Document? currentActive = AcApp.DocumentManager.MdiActiveDocument;
             Document? alreadyOpen = DocumentSessionManager.FindOpenDocument(normalized);
+            bool hasActive = currentActive is not null;
+            bool activeIsManaged = currentActive is null || DocumentSessionManager.GetOrCreate(currentActive).IsManaged;
+            bool targetIsManaged = alreadyOpen is not null && DocumentSessionManager.GetOrCreate(alreadyOpen).IsManaged;
+            bool isSameDocument = alreadyOpen is not null && ReferenceEquals(currentActive, alreadyOpen);
+
+            GuardDecision openDecision = SecurityPolicy.EvaluateOpenDrawingGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                DocumentSessionManager.RestrictedExecutionEnabled,
+                readOnly,
+                hasActive,
+                activeIsManaged,
+                alreadyOpen is not null,
+                targetIsManaged,
+                isSameDocument);
+            if (!openDecision.Allowed)
+            {
+                throw new AcadGatewayException(openDecision.ErrorCode!, openDecision.ErrorMessage!);
+            }
+
+            if (currentActive is not null)
+            {
+                Acad.EnsureQuiescent(currentActive);
+            }
+
             Document target = alreadyOpen ?? AcApp.DocumentManager.Open(normalized, readOnly);
             AcApp.DocumentManager.MdiActiveDocument = target;
             DocumentSessionManager.ObserveActiveDocument(target.Name);
@@ -205,10 +294,32 @@ public static class DocumentControlService
 
         return MainThread.InvokeAsync(() =>
         {
+            Document? currentActive = AcApp.DocumentManager.MdiActiveDocument;
             Document doc = Acad.ResolveDocument(targetName);
+            DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
+            bool hasActive = currentActive is not null;
+            bool activeIsManaged = currentActive is null || DocumentSessionManager.GetOrCreate(currentActive).IsManaged;
+            bool isSameDocument = ReferenceEquals(currentActive, doc);
+
+            GuardDecision focusDecision = SecurityPolicy.EvaluateDocumentFocusGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                DocumentSessionManager.RestrictedExecutionEnabled,
+                hasActive,
+                activeIsManaged,
+                session.IsManaged,
+                isSameDocument);
+            if (!focusDecision.Allowed)
+            {
+                throw new AcadGatewayException(focusDecision.ErrorCode!, focusDecision.ErrorMessage!);
+            }
+
+            if (currentActive is not null)
+            {
+                Acad.EnsureQuiescent(currentActive);
+            }
+
             AcApp.DocumentManager.MdiActiveDocument = doc;
             DocumentSessionManager.ObserveActiveDocument(doc.Name);
-            DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
 
             return JsonSerializer.Serialize(new
             {
@@ -233,6 +344,7 @@ public static class DocumentControlService
         bool save = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "save") ?? false);
         bool discardChanges = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "discard_changes") ?? false);
         string? saveAsPath = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetStringOpt(root, "save_as") : null;
+        bool overwrite = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "overwrite") ?? false);
 
         if (!string.IsNullOrWhiteSpace(saveAsPath))
         {
@@ -242,6 +354,7 @@ public static class DocumentControlService
             }
 
             DatabaseHelpers.EnsureNoReparsePoints(validatedSavePath);
+            DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(validatedSavePath, ".bak"));
 
             saveAsPath = validatedSavePath;
             save = true;
@@ -260,7 +373,7 @@ public static class DocumentControlService
             {
                 throw new AcadGatewayException(
                     "edit_guard",
-                    $"Drawing '{doc.Name}' is protected by Edit Guard. Call allow_edit_document before closing via automation.");
+                    $"Drawing '{doc.Name}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD before closing via automation, or create a new drawing with new_drawing.");
             }
 
             Acad.EnsureQuiescent(doc);
@@ -288,6 +401,16 @@ public static class DocumentControlService
                     throw new AcadGatewayException(
                         "bad_argument",
                         $"Unsaved drawing '{closedName}' requires an explicit 'save_as' .dwg path to save before closing.");
+                }
+
+                DatabaseHelpers.EnsureNoReparsePoints(destination);
+                DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(destination, ".bak"));
+
+                if (File.Exists(destination) && !overwrite)
+                {
+                    throw new AcadGatewayException(
+                        "already_exists",
+                        $"File '{destination}' already exists. Pass overwrite=true to replace it.");
                 }
 
                 doc.CloseAndSave(destination);
@@ -513,10 +636,17 @@ public static class DocumentControlService
         throw new AcadGatewayException("bad_argument", $"Invalid value type for system variable '{name}'.");
     }
 
+    private sealed record SavePreflight(
+        string SessionId,
+        string PrevDocName,
+        string TargetPath,
+        bool IsInPlace,
+        bool EditGuardBlocked);
+
     /// <summary>
     /// Saves the active or target drawing in place or to a validated local <c>.dwg</c> path via <c>Database.SaveAs</c>.
     /// </summary>
-    public static Task<string> SaveDrawingAsync(string body)
+    public static async Task<string> SaveDrawingAsync(string body)
     {
         JsonElement root = string.IsNullOrWhiteSpace(body) ? default : DatabaseHelpers.ParseJsonObject(body);
         string? rawFilePath = root.ValueKind == JsonValueKind.Object
@@ -524,7 +654,7 @@ public static class DocumentControlService
             : null;
         bool overwrite = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "overwrite") ?? false);
         string? rawVersion = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetStringOpt(root, "dwg_version") : null;
-        bool bakAndRename = root.ValueKind != JsonValueKind.Object || (DatabaseHelpers.GetBoolOpt(root, "bak_and_rename") ?? true);
+        bool? requestedBakAndRename = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetBoolOpt(root, "bak_and_rename") : null;
         bool createDirectories = root.ValueKind == JsonValueKind.Object && (DatabaseHelpers.GetBoolOpt(root, "create_directories") ?? false);
         string? documentName = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetStringOpt(root, "document") : null;
         long? expectedRevision = root.ValueKind == JsonValueKind.Object ? DatabaseHelpers.GetLongOpt(root, "expected_revision") : null;
@@ -543,12 +673,14 @@ public static class DocumentControlService
             }
 
             DatabaseHelpers.EnsureNoReparsePoints(normPath);
+            DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(normPath, ".bak"));
             validatedPath = normPath;
         }
 
         DwgVersion dwgVersion = MapDwgVersion(canonicalVersion);
 
-        return Acad.RunOnDocumentAsync((doc, session) =>
+        // Phase 1 (UI thread): validate document state, revision, Edit Guard, read-only, and open-document conflicts.
+        SavePreflight preflight = await Acad.RunOnDocumentAsync((doc, session) =>
         {
             Acad.EnsureQuiescent(doc);
             Acad.CheckRevision(session, expectedRevision);
@@ -564,24 +696,25 @@ public static class DocumentControlService
 
             bool isInPlace = Path.IsPathFullyQualified(prevDocName) &&
                 string.Equals(Path.GetFullPath(prevDocName), Path.GetFullPath(targetPath), StringComparison.OrdinalIgnoreCase);
+            bool effectiveBakAndRename = SecurityPolicy.ResolveSaveBakAndRename(requestedBakAndRename, isInPlace);
+            bool existed = File.Exists(targetPath);
 
-            if (isInPlace)
+            GuardDecision saveDecision = SecurityPolicy.EvaluateSaveDocumentGuard(
+                DocumentSessionManager.EditGuardEnabled,
+                DocumentSessionManager.RestrictedExecutionEnabled,
+                session.IsManaged,
+                doc.IsReadOnly,
+                isInPlace,
+                effectiveBakAndRename,
+                existed,
+                overwrite,
+                createDirectories);
+            if (!saveDecision.Allowed)
             {
-                if (DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
-                {
-                    throw new AcadGatewayException(
-                        "edit_guard",
-                        $"Drawing '{prevDocName}' is protected by Edit Guard. Call allow_edit_document or save to a new 'file_path'.");
-                }
-
-                if (doc.IsReadOnly)
-                {
-                    throw new AcadGatewayException(
-                        "read_only",
-                        $"Drawing '{prevDocName}' is open read-only. Provide a new 'file_path' to save a copy.");
-                }
+                throw new AcadGatewayException(saveDecision.ErrorCode!, saveDecision.ErrorMessage!);
             }
-            else
+
+            if (!isInPlace)
             {
                 Document? conflict = DocumentSessionManager.FindOpenDocument(targetPath);
                 if (conflict is not null && !ReferenceEquals(conflict, doc))
@@ -592,71 +725,125 @@ public static class DocumentControlService
                 }
             }
 
-            bool existed = File.Exists(targetPath);
-            if (!isInPlace && existed && !overwrite)
+            return new SavePreflight(
+                session.Id,
+                prevDocName,
+                targetPath,
+                isInPlace,
+                DocumentSessionManager.EditGuardEnabled && !session.IsManaged);
+        }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName).ConfigureAwait(false);
+
+        // Phase 2 (background thread): run synchronous filesystem probes and deferred directory creation off the UI thread.
+        SaveTargetProbeResult probe = await Task.Run(() => GatewayIoHelpers.PrepareSaveTarget(
+            preflight.TargetPath,
+            preflight.IsInPlace,
+            overwrite,
+            preflight.EditGuardBlocked,
+            createDirectories,
+            path =>
+            {
+                DatabaseHelpers.EnsureNoReparsePoints(path);
+                DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(path, ".bak"));
+            })).ConfigureAwait(false);
+
+        if (!probe.Succeeded)
+        {
+            throw new AcadGatewayException(probe.ErrorCode!, probe.ErrorMessage!);
+        }
+
+        // Phase 3 (UI thread): re-verify quiescence, revision, and guards, then execute Database.SaveAs.
+        (string savedDocName, long savedRevision) = await Acad.RunOnDocumentAsync((doc, session) =>
+        {
+            Acad.EnsureQuiescent(doc);
+            Acad.CheckRevision(session, expectedRevision);
+
+            if (preflight.IsInPlace)
+            {
+                if (DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
+                {
+                    throw new AcadGatewayException(
+                        "edit_guard",
+                        $"Drawing '{preflight.PrevDocName}' is protected by Edit Guard. Run AI_ALLOW_EDIT in AutoCAD or save a copy to a new 'file_path'.");
+                }
+
+                if (doc.IsReadOnly)
+                {
+                    throw new AcadGatewayException(
+                        "read_only",
+                        $"Drawing '{preflight.PrevDocName}' is open read-only. Provide a new 'file_path' to save a copy.");
+                }
+            }
+            else
+            {
+                Document? conflict = DocumentSessionManager.FindOpenDocument(preflight.TargetPath);
+                if (conflict is not null && !ReferenceEquals(conflict, doc))
+                {
+                    throw new AcadGatewayException(
+                        "busy",
+                        $"Target path '{preflight.TargetPath}' is already open in another AutoCAD document window.");
+                }
+
+                if (probe.Existed && overwrite && DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
+                {
+                    throw new AcadGatewayException(
+                        "edit_guard",
+                        $"Overwriting '{preflight.TargetPath}' from an unmanaged drawing requires running AI_ALLOW_EDIT in AutoCAD.");
+                }
+            }
+
+            if (probe.Existed && !overwrite)
             {
                 throw new AcadGatewayException(
                     "already_exists",
-                    $"File '{targetPath}' already exists. Pass overwrite=true to replace it.");
+                    $"File '{preflight.TargetPath}' already exists. Pass overwrite=true to replace it.");
             }
 
-            if (existed && overwrite && DocumentSessionManager.EditGuardEnabled && !session.IsManaged)
-            {
-                throw new AcadGatewayException(
-                    "edit_guard",
-                    $"Overwriting '{targetPath}' from an unmanaged drawing requires allow_edit_document.");
-            }
+            DatabaseHelpers.EnsureNoReparsePoints(preflight.TargetPath);
+            DatabaseHelpers.EnsureNoReparsePoints(Path.ChangeExtension(preflight.TargetPath, ".bak"));
 
-            // Defer directory creation until every document, Edit Guard, revision, and overwrite check succeeds.
-            string? parent = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
-            {
-                if (!createDirectories)
-                {
-                    throw new AcadGatewayException(
-                        "not_found",
-                        $"Target directory '{parent}' does not exist. Pass create_directories=true to create it.");
-                }
-
-                Directory.CreateDirectory(parent);
-                DatabaseHelpers.EnsureNoReparsePoints(targetPath);
-            }
+            bool effectiveBakAndRename = SecurityPolicy.ResolveSaveBakAndRename(requestedBakAndRename, preflight.IsInPlace);
 
             using DocumentLock docLock = doc.LockDocument();
             try
             {
-                doc.Database.SaveAs(targetPath, isInPlace || bakAndRename, dwgVersion, doc.Database.SecurityParameters);
+                doc.Database.SaveAs(preflight.TargetPath, effectiveBakAndRename, dwgVersion, doc.Database.SecurityParameters);
             }
             catch (Autodesk.AutoCAD.Runtime.Exception ex)
             {
-                throw new AcadGatewayException("autocad_error", $"Failed to save drawing to '{targetPath}': {ex.Message} ({ex.ErrorStatus})");
+                throw new AcadGatewayException("autocad_error", $"Failed to save drawing to '{preflight.TargetPath}': {ex.Message} ({ex.ErrorStatus})");
             }
             catch (IOException ex)
             {
-                throw new AcadGatewayException("invalid_path", $"I/O error saving '{targetPath}': {ex.Message}");
+                throw new AcadGatewayException("invalid_path", $"I/O error saving '{preflight.TargetPath}': {ex.Message}");
             }
             catch (UnauthorizedAccessException ex)
             {
-                throw new AcadGatewayException("invalid_path", $"Access denied saving '{targetPath}': {ex.Message}");
+                throw new AcadGatewayException("invalid_path", $"Access denied saving '{preflight.TargetPath}': {ex.Message}");
             }
 
             DocumentSessionManager.ObserveActiveDocument(AcApp.DocumentManager.MdiActiveDocument?.Name);
-            long sizeBytes = File.Exists(targetPath) ? new FileInfo(targetPath).Length : 0L;
+            return (doc.Name, session.Revision);
+        }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName ?? preflight.SessionId).ConfigureAwait(false);
+
+        // Phase 4 (background thread): inspect final file size and serialize JSON payload off the UI thread.
+        return await Task.Run(() =>
+        {
+            long sizeBytes = File.Exists(preflight.TargetPath) ? new FileInfo(preflight.TargetPath).Length : 0L;
 
             return JsonSerializer.Serialize(new
             {
                 status = "success",
                 ok = true,
-                file_path = targetPath,
-                previous_document = prevDocName,
-                document = doc.Name,
-                in_place = isInPlace,
-                overwritten = existed,
+                file_path = preflight.TargetPath,
+                previous_document = preflight.PrevDocName,
+                document = savedDocName,
+                in_place = preflight.IsInPlace,
+                overwritten = probe.Existed,
                 dwg_version = canonicalVersion,
                 file_size_bytes = sizeBytes,
-                revision = session.Revision,
+                revision = savedRevision,
             }, GatewayProtocol.WireJsonOptions);
-        }, write: false, requireIdle: false, expectedRevision: null, documentName: documentName);
+        }).ConfigureAwait(false);
     }
 
     private static DwgVersion MapDwgVersion(string canonicalVersion) => canonicalVersion switch
@@ -690,7 +877,6 @@ public static class DocumentControlService
             Acad.EnsureActiveDocument(doc, documentName, "regen_all");
 
             doc.Editor.Command("_.REGENALL");
-            doc.Editor.Regen();
             DocumentSession session = DocumentSessionManager.GetOrCreate(doc);
 
             return JsonSerializer.Serialize(new

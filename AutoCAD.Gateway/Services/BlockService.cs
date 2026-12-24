@@ -56,6 +56,22 @@ public static class BlockService
             throw new AcadGatewayException("bad_argument", $"'operations' must be an array of 1..{SecurityPolicy.MaxBatchOperations} objects.");
         }
 
+        if (root.TryGetProperty("attributes", out JsonElement preAttrsEl) && preAttrsEl.ValueKind != JsonValueKind.Null)
+        {
+            if (preAttrsEl.ValueKind != JsonValueKind.Array)
+            {
+                throw new AcadGatewayException("bad_argument", "'attributes' must be an array of attribute definition objects.");
+            }
+
+            int attrCount = preAttrsEl.GetArrayLength();
+            if (attrCount > SecurityPolicy.MaxBlockAttributes)
+            {
+                throw new AcadGatewayException(
+                    "bad_argument",
+                    $"'attributes' cannot exceed {SecurityPolicy.MaxBlockAttributes} definitions (got {attrCount}).");
+            }
+        }
+
         string? documentName = DatabaseHelpers.GetStringOpt(root, "document");
         long? expectedRevision = DatabaseHelpers.GetLongOpt(root, "expected_revision");
 
@@ -143,6 +159,7 @@ public static class BlockService
 
                 if (hasOps)
                 {
+                    var tableCache = new TransactionTableCache(ctx.Db, ctx.Tr);
                     foreach (JsonElement opSpec in opsEl.EnumerateArray())
                     {
                         if (opSpec.ValueKind != JsonValueKind.Object)
@@ -151,7 +168,7 @@ public static class BlockService
                         }
 
                         string type = DatabaseHelpers.GetRequiredString(opSpec, "type");
-                        EntityService.CreateEntityInTransaction(ctx.Db, ctx.Tr, opSpec, type, targetSpace: btr);
+                        EntityService.CreateEntityInTransaction(ctx.Db, ctx.Tr, opSpec, type, targetSpace: btr, cache: tableCache);
                         entityCount++;
                     }
                 }
@@ -213,7 +230,8 @@ public static class BlockService
             foreach (ObjectId objId in btr)
             {
                 if (objId.IsNull || objId.IsErased) continue;
-                if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is AttributeDefinition attDef)
+                DBObject obj = ctx.Tr.GetObject(objId, OpenMode.ForRead, false);
+                if (obj is AttributeDefinition attDef)
                 {
                     attributes.Add(new
                     {
@@ -224,7 +242,7 @@ public static class BlockService
                         height = attDef.Height,
                     });
                 }
-                else if (ctx.Tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent)
+                else if (obj is Entity ent)
                 {
                     entities.Add(new
                     {
@@ -343,13 +361,13 @@ public static class BlockService
 
             foreach (ObjectId attId in br.AttributeCollection)
             {
-                if (ctx.Tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRead &&
-                    updates.TryGetValue(attRead.Tag, out string? newVal))
+                if (ctx.Tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att &&
+                    updates.TryGetValue(att.Tag, out string? newVal))
                 {
-                    var attWrite = (AttributeReference)ctx.Tr.GetObject(attId, OpenMode.ForWrite);
-                    attWrite.TextString = newVal;
-                    updatedTags.Add(attWrite.Tag);
-                    remaining.Remove(attWrite.Tag);
+                    att.UpgradeOpen();
+                    att.TextString = newVal;
+                    updatedTags.Add(att.Tag);
+                    remaining.Remove(att.Tag);
                 }
             }
 
@@ -426,6 +444,7 @@ public static class BlockService
             List<ObjectId> ids = DatabaseHelpers.ResolveHandles(ctx.Db, root);
             var createdHandles = new List<string>();
             var erasedHandles = new List<string>();
+            var ownerCache = new Dictionary<ObjectId, BlockTableRecord>();
 
             foreach (ObjectId id in ids)
             {
@@ -434,9 +453,16 @@ public static class BlockService
                     throw new AcadGatewayException("bad_argument", $"Handle '{id.Handle}' is not a top-level drawing entity.");
                 }
 
-                if (ctx.Tr.GetObject(ent.BlockId, OpenMode.ForWrite, false) is not BlockTableRecord owner)
+                ObjectId ownerId = ent.BlockId;
+                if (!ownerCache.TryGetValue(ownerId, out BlockTableRecord? owner))
                 {
-                    throw new AcadGatewayException("bad_argument", $"Entity '{ent.Handle}' cannot be exploded outside a block space.");
+                    if (ctx.Tr.GetObject(ownerId, OpenMode.ForWrite, false) is not BlockTableRecord openedOwner)
+                    {
+                        throw new AcadGatewayException("bad_argument", $"Entity '{ent.Handle}' cannot be exploded outside a block space.");
+                    }
+
+                    owner = openedOwner;
+                    ownerCache[ownerId] = owner;
                 }
 
                 // Preserve visible AttributeReference values as DBText before Explode strips them into ATTDEFs.
@@ -450,20 +476,34 @@ public static class BlockService
                         {
                             if (ctx.Tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference attRef && !attRef.Invisible)
                             {
+                                if ((long)createdHandles.Count + attrTexts.Count + 1 > SecurityPolicy.MaxExplodedEntities)
+                                {
+                                    throw new AcadGatewayException(
+                                        "bad_argument",
+                                        $"Explode operation exceeded cumulative limit of {SecurityPolicy.MaxExplodedEntities} entities.");
+                                }
+
                                 attrTexts.Add(ConvertAttributeToText(ctx.Db, attRef));
                             }
                         }
                     }
 
                     ent.Explode(pieces);
-                    if (pieces.Count == 0 && attrTexts.Count == 0)
-                    {
-                        throw new AcadGatewayException("bad_argument", $"Entity '{ent.Handle}' ({ent.GetRXClass().DxfName}) produced no exploded geometry.");
-                    }
-
                     var addedSet = new HashSet<DBObject>();
                     try
                     {
+                        if (pieces.Count == 0 && attrTexts.Count == 0)
+                        {
+                            throw new AcadGatewayException("bad_argument", $"Entity '{ent.Handle}' ({ent.GetRXClass().DxfName}) produced no exploded geometry.");
+                        }
+
+                        if ((long)createdHandles.Count + pieces.Count + attrTexts.Count > SecurityPolicy.MaxExplodedEntities)
+                        {
+                            throw new AcadGatewayException(
+                                "bad_argument",
+                                $"Explode operation exceeded cumulative limit of {SecurityPolicy.MaxExplodedEntities} entities.");
+                        }
+
                         foreach (DBObject obj in pieces)
                         {
                             if (obj is AttributeDefinition)
@@ -509,9 +549,9 @@ public static class BlockService
 
                 if (eraseSource)
                 {
-                    var writeEnt = (Entity)ctx.Tr.GetObject(id, OpenMode.ForWrite);
-                    string h = writeEnt.Handle.ToString();
-                    writeEnt.Erase();
+                    ent.UpgradeOpen();
+                    string h = ent.Handle.ToString();
+                    ent.Erase();
                     erasedHandles.Add(h);
                 }
             }
@@ -558,6 +598,14 @@ public static class BlockService
         if (attrsEl.ValueKind != JsonValueKind.Array)
         {
             throw new AcadGatewayException("bad_argument", "'attributes' must be an array of attribute definition objects.");
+        }
+
+        int attrCount = attrsEl.GetArrayLength();
+        if (attrCount > SecurityPolicy.MaxBlockAttributes)
+        {
+            throw new AcadGatewayException(
+                "bad_argument",
+                $"'attributes' cannot exceed {SecurityPolicy.MaxBlockAttributes} definitions (got {attrCount}).");
         }
 
         foreach (JsonElement item in attrsEl.EnumerateArray())

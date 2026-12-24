@@ -23,6 +23,14 @@ def test_lisp_string():
     assert lisp_string("WALLS") == '"WALLS"'
     assert lisp_string('TEXT "WITH QUOTES"') == '"TEXT \\"WITH QUOTES\\""'
     assert lisp_string("LINE1\nLINE2") == '"LINE1 LINE2"'
+    assert lisp_string("LINE1\rLINE2") == '"LINE1 LINE2"'
+    assert lisp_string(r"C:\drawings\plan.dwg") == r'"C:\\drawings\\plan.dwg"'
+
+
+def test_lisp_string_strips_control_characters():
+    assert lisp_string("A\x00B\x03C\x1bD") == '"ABCD"'
+    assert lisp_string("\x01\x07\t\x0b\x0c\x1fSAFE\x7f") == '"SAFE"'
+    assert lisp_string("HELLO\x03\nWORLD\x1b\r!") == '"HELLO WORLD !"'
 
 
 def test_num_formatting():

@@ -239,6 +239,7 @@ internal sealed class AutoCADToolCatalog
                 : paramMeta.CanonicalName.Trim();
             StructuredJsonKind structuredJson = paramMeta?.StructuredJson ?? StructuredJsonKind.None;
             bool acceptScalarAsString = paramMeta?.AcceptScalarAsString == true;
+            bool acceptBooleanAsString = paramMeta?.AcceptBooleanAsString == true;
 
             bool isRequired = !clrParam.HasDefaultValue;
             bool allowsNull = Nullable.GetUnderlyingType(clrParam.ParameterType) is not null
@@ -253,7 +254,8 @@ internal sealed class AutoCADToolCatalog
                 isRequired,
                 allowsNull,
                 structuredJson,
-                acceptScalarAsString);
+                acceptScalarAsString,
+                acceptBooleanAsString);
 
             parameters.Add(paramDesc);
             RegisterAcceptedName(byAcceptedName, canonicalName, paramDesc, toolName);
@@ -334,22 +336,23 @@ internal sealed class AutoCADToolCatalog
             {
                 writer.WritePropertyName(paramDesc.CanonicalName);
                 bool hasRaw = rawProperties.TryGetValue(paramDesc.ClrName, out JsonElement rawProp);
-                if (paramDesc.StructuredJson == StructuredJsonKind.None)
+                if (paramDesc.StructuredJson != StructuredJsonKind.None)
                 {
-                    if (hasRaw)
-                    {
-                        rawProp.WriteTo(writer);
-                    }
-                    else
-                    {
-                        writer.WriteStartObject();
-                        writer.WriteString("type", "string");
-                        writer.WriteEndObject();
-                    }
+                    WriteStructuredPropertySchema(writer, hasRaw ? rawProp : null, paramDesc);
+                }
+                else if (paramDesc.AcceptScalarAsString)
+                {
+                    WriteScalarPropertySchema(writer, hasRaw ? rawProp : null, paramDesc);
+                }
+                else if (hasRaw)
+                {
+                    rawProp.WriteTo(writer);
                 }
                 else
                 {
-                    WriteStructuredPropertySchema(writer, hasRaw ? rawProp : null, paramDesc);
+                    writer.WriteStartObject();
+                    writer.WriteString("type", "string");
+                    writer.WriteEndObject();
                 }
             }
 
@@ -409,6 +412,51 @@ internal sealed class AutoCADToolCatalog
         writer.WriteStartObject();
         writer.WriteString("type", "string");
         writer.WriteEndObject();
+        if (paramDesc.AllowsNull)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "null");
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteScalarPropertySchema(
+        Utf8JsonWriter writer,
+        JsonElement? rawProp,
+        ToolParameterDescriptor paramDesc)
+    {
+        writer.WriteStartObject();
+
+        if (rawProp is { ValueKind: JsonValueKind.Object } obj)
+        {
+            foreach (JsonProperty prop in obj.EnumerateObject())
+            {
+                if (prop.Name is "type" or "anyOf")
+                {
+                    continue;
+                }
+
+                prop.WriteTo(writer);
+            }
+        }
+
+        writer.WritePropertyName("anyOf");
+        writer.WriteStartArray();
+        writer.WriteStartObject();
+        writer.WriteString("type", "string");
+        writer.WriteEndObject();
+        writer.WriteStartObject();
+        writer.WriteString("type", "number");
+        writer.WriteEndObject();
+        if (paramDesc.AcceptBooleanAsString)
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "boolean");
+            writer.WriteEndObject();
+        }
         if (paramDesc.AllowsNull)
         {
             writer.WriteStartObject();
@@ -502,4 +550,5 @@ internal sealed record ToolParameterDescriptor(
     bool IsRequired,
     bool AllowsNull,
     StructuredJsonKind StructuredJson,
-    bool AcceptScalarAsString);
+    bool AcceptScalarAsString,
+    bool AcceptBooleanAsString);

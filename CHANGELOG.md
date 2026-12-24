@@ -18,19 +18,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added native `create_layout` (`POST /plotting/layout` with `clear_default_viewport`), `configure_layout_page` (`POST /plotting/page-setup` ISO A0-A4 landscape/portrait `PlotRotation`), `insert_title_block` (`POST /plotting/title-block` with `iso_standard`, `compact`, `detailed` and optional raster logo), `insert_raster_image` (`POST /drafting/raster-image`), `load_lisp_file` (`POST /lisp/load`), `save_drawing` (`POST /documents/save` safe `Database.SaveAs` with overwrite protection and `DwgVersion` mapping), and `regen_all` (`POST /session/regen`).
   - Expanded `create_viewport` (`POST /plotting/viewport`) with 3D DCS camera controls (`center_model_z`, `view_direction`, `twist_angle`, `shade_plot`, `visual_style`, `lock_viewport`) and `create_layer` / `set_layer_state` with ACI color, on-demand `.lin` linetype loading, ISO `lineweight`, `is_plottable`, and `description`.
   - Standardized Gateway JSON responses with `ok`, `status`, and `duration_ms` (`RequestRouter`) and added structured `error.hint` diagnostics.
+- **Console Commands, Cross-Runtime Parity Tests & CI Automation:**
+  - Added `AI_ALLOW_EDIT` and `AI_RESTRICTED_MODE` AutoCAD console commands (and registered all 8 Gateway commands in the Autoloader `.bundle` manifest).
+  - Expanded offline test suites with cross-runtime C#/Python parity checks (`CrossRuntimeParityTests`, `test_cross_runtime_parity.py`), .NET `HttpClient` transport tests (`GatewayClientHttpTests`), input/response cap tests, and a Linux offline CI job (`linux-offline-tests`) alongside weekly grouped Dependabot updates (`.github/dependabot.yml`).
 
 ### Changed
 - **Decomposed Gateway & MCP Architecture:**
-  - Split `PlottingService.cs` into `LayoutService.cs`, `ViewportService.cs`, `TitleBlockBuilder.cs`, and `PlottingService.cs`; extracted `RasterImageService.cs` from `DraftingService.cs`; extracted `BatchElementNormalizer.cs` from `DrawingTools.cs`; and split contract policies into `LineWeightPolicy.cs`, `DwgVersionPolicy.cs`, `PlottingPolicy.cs`, `OutputFormat.cs`, and `ToolAnnotationPolicy.cs`.
+  - Split `PlottingService.cs` into `LayoutService.cs`, `ViewportService.cs`, `TitleBlockBuilder.cs`, and `PlottingService.cs`; extracted `RasterImageService.cs` from `DraftingService.cs`; extracted `BatchElementNormalizer.cs` from `DrawingTools.cs`; and split contract policies into `LineWeightPolicy.cs`, `DwgVersionPolicy.cs`, `PlottingPolicy.cs`, `OutputFormat.cs`, `ToolAnnotationPolicy.cs`, `GatewayIoHelpers.cs`, and `WakeCoalescer.cs`.
+  - Routed direct .NET MCP tools through `CatalogDirectMcpServerTool`, emitted scalar `anyOf` schemas while restricting boolean coercion in `compound` mode, and standardized timeout handling (`timeout` error code, `10s` client headroom, and single `LispBridge` deadline).
   - Fixed `create_dimension` metric scaling via `SetDimstyleData` across both `INSUNITS = 4` (mm) and `INSUNITS = 6` (m), stabilized silent synchronous `PlotEngine` PDF plotting (`BACKGROUNDPLOT=0`), and **moved `regen_all` in `compound` mode from `autocad_measurement` to `autocad_execution`** (breaking change for `autocad_measurement(action="regen_all")` callers; `granular` and `core` modes are unchanged).
+- **Transport, Discovery & Batch Performance:**
+  - Enabled HTTP/1.1 keep-alive (`45s` idle timeout) in `HttpGatewayServer` with pressure shedding (`KeepAliveReserveSlots = 4` under `MaxConcurrentConnections = 32`), canonicalized `localhost` to `127.0.0.1` across both clients, and made Python instance discovery lazy, async, and cached (`30s` TTL with dead-PID caching).
+  - Executed `POST /batch` writes inside a single ObjectARX transaction with symbol-table caching, pre-filtered `ObjectClass` in context scans, deferred extents calculation, cached Civil 3D lookup, collapsed redundant UI hops/`Application.Idle` subscriptions/`WM_NULL` wakeups, and offloaded screenshot encoding and pre-save/pre-plot filesystem checks off the UI thread.
 
 ### Fixed
 - **Live Command-Context Rejection on `regen_all`:**
   - Removed the redundant `Acad.EnsureQuiescent(doc)` call inside `DocumentControlService.RegenAllAsync`'s `ExecuteInCommandContextAsync` callback, keeping the `preflight` quiescence guard before entering AutoCAD's `EXECUTEFUNCTION` command context.
+- **PDF Plotting, Lockfile & Bundle Installer Fixes:**
+  - Activated inactive target layouts temporarily before `PlotInfoValidator.Validate` in `PlottingService.BuildValidatedPlotInfo` (preventing `eLayoutNotCurrent`) and restored the prior layout on Phase 1 validation or Phase 3 errors.
+  - Added `PlottingPolicy.IsPdfPlotDevice` and `TryResolvePdfPlotDevice` so layouts inheriting non-PDF physical printers fall back to `DWG To PDF.pc3` with an explicit warning during PDF export.
+  - Enforced `overwrite` and `create_directories` opt-ins inside `GatewayIoHelpers.PreparePlotTarget` before creating directories or probing locks, synchronized `AutoCAD.McpPython/uv.lock` to `2.7.0`, and fixed `Test-BundleUnlocked` under `Set-StrictMode` in `scripts/install-bundle.ps1`.
+- **Error Envelope & Windows Test Portability:**
+  - Normalized non-envelope HTTP 4xx/5xx JSON responses across Python and .NET clients, aligned document tool error codes (`invalid_path`, `forbidden`), and skipped symlink-creation assertions gracefully on Windows hosts lacking `SeCreateSymbolicLinkPrivilege`.
 
 ### Security
-- **Audit Hardening (`security-audit` + Thermos):**
-  - Enforced `LispBridge.LoadFileAsync` file size cap (`16 MiB`), deferred directory creation until after document/revision/Edit-Guard/layout validations in `PlotPdfAsync` and `SaveDrawingAsync`, upgraded `RasterImageDef` to `ForWrite` on reused logos, blocked `ByLayer`/`ByBlock` layer linetypes, and removed `AcceptScalarAsString` parameter-name hardcoding from `CompoundDispatcher`.
+- **Safe-by-Default Edit Guard, Restricted Mode & Overwrite Opt-Ins:**
+  - Defaulted both Edit Guard and Restricted Mode to enabled (`AUTOCAD_GATEWAY_EDIT_GUARD=0` / `AUTOCAD_GATEWAY_RESTRICTED_MODE=0` to opt out), restricted Edit Guard unlocking to the local AutoCAD console (`AI_ALLOW_EDIT`; HTTP `allow=true` returns `403 edit_guard_console_only`), blocked `AI_*` control commands on `/execute` (`403 blocked_command`), and omitted `(vl-load-com)` in `LispBridge` unless `AUTOCAD_GATEWAY_ALLOW_LISP_COM=1`.
+  - Extended Edit Guard and Restricted Mode enforcement across document lifecycle endpoints (`save`, `open`, `activate`, `cancel_command`, `create_directories`) and added explicit `overwrite=false` / `create_directories=false` opt-ins synchronized across C# and Python.
+- **Path, Plotting, Descriptor & Transport Hardening:**
+  - Unified OS-independent Windows path and plot-style validation across C# and Python (`HasControlChars`, reserved device names with trailing spaces, dotfile rejection), enforced reparse-point/symlink ancestor checks and in-memory AutoLISP evaluation, and allowlisted `plot_device` names against installed plotters.
+  - Hardened instance descriptor permissions, safe file opens, PID reuse verification, and fail-closed endpoint/token validation (`config_error`); bounded concurrent connections (`503 service_unavailable`), queue depths (`503 queue_full`), execute command length (`64 KiB`), geometry vertices (`10,000`), table bounds, JSON payload/HTTP response sizes (`16 MiB`), context scan caps, and LISP nesting depth (`64`) with lexically bound callbacks and `PrintWindow` screenshot capture.
+- **CI/CD Supply-Chain Hardening:**
+  - Split build and publish jobs with `permissions: {}` default-deny scoping, pinned all 22 external GitHub Action references across 4 workflows to 40-character commit SHAs, disabled checkout credential persistence (`persist-credentials: false`), added job `timeout-minutes` and release concurrency guards, defaulted manual PyPI dispatches to `testpypi`, and validated SemVer tag refs strictly.
 
 ---
 

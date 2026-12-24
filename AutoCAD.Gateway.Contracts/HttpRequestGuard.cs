@@ -45,10 +45,23 @@ public static class HttpRequestGuard
         string headerText,
         out string method,
         out string rawTarget,
+        out Dictionary<string, string> headers) =>
+        TryParseHead(headerText, out method, out rawTarget, out _, out headers);
+
+    /// <summary>
+    /// Parses an HTTP/1.x request head into method, raw target, HTTP version, and case-insensitive headers.
+    /// Rejects malformed request lines, bare LF, pre-colon whitespace, and duplicate critical headers.
+    /// </summary>
+    public static bool TryParseHead(
+        string headerText,
+        out string method,
+        out string rawTarget,
+        out string httpVersion,
         out Dictionary<string, string> headers)
     {
         method = string.Empty;
         rawTarget = string.Empty;
+        httpVersion = string.Empty;
         headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         if (string.IsNullOrEmpty(headerText))
@@ -92,11 +105,12 @@ public static class HttpRequestGuard
         }
 
         rawTarget = parts[1];
+        httpVersion = parts[2];
 
         for (int i = 1; i < lines.Length; i++)
         {
             string line = lines[i];
-            if (string.IsNullOrEmpty(line) || HasControlOrLineBreak(line))
+            if (string.IsNullOrEmpty(line) || HasControlOrLineBreak(line, allowHorizontalTab: true))
             {
                 return false;
             }
@@ -114,15 +128,69 @@ public static class HttpRequestGuard
             }
 
             string value = line[(colon + 1)..].Trim(' ', '\t');
-            if (headers.ContainsKey(name) && SingleValueCriticalHeaders.Contains(name))
+            if (headers.TryGetValue(name, out string? existing))
             {
-                return false;
+                if (SingleValueCriticalHeaders.Contains(name))
+                {
+                    return false;
+                }
+
+                if (string.Equals(name, "Connection", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(existing))
+                {
+                    headers[name] = string.IsNullOrEmpty(value) ? existing : $"{existing}, {value}";
+                    continue;
+                }
             }
 
             headers[name] = value;
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Evaluates whether an HTTP/1.x connection should remain persistent after serving a request
+    /// based on the parsed HTTP version and <c>Connection</c> header tokens per RFC 9112.
+    /// </summary>
+    public static bool ShouldKeepAlive(string httpVersion, IReadOnlyDictionary<string, string> headers)
+    {
+        bool hasClose = false;
+        bool hasKeepAlive = false;
+
+        if (headers.TryGetValue("Connection", out string? connectionHeader) &&
+            !string.IsNullOrWhiteSpace(connectionHeader))
+        {
+            foreach (string rawToken in connectionHeader.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string token = rawToken.Trim(' ', '\t');
+                if (token.Equals("close", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasClose = true;
+                }
+                else if (token.Equals("keep-alive", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasKeepAlive = true;
+                }
+            }
+        }
+
+        if (hasClose)
+        {
+            return false;
+        }
+
+        if (string.Equals(httpVersion, "HTTP/1.1", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (string.Equals(httpVersion, "HTTP/1.0", StringComparison.Ordinal))
+        {
+            return hasKeepAlive;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -136,7 +204,7 @@ public static class HttpRequestGuard
         path = string.Empty;
         query = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        if (string.IsNullOrEmpty(rawTarget))
+        if (string.IsNullOrEmpty(rawTarget) || HasControlOrLineBreak(rawTarget))
         {
             return false;
         }
@@ -159,6 +227,12 @@ public static class HttpRequestGuard
             return false;
         }
 
+        if (HasControlOrLineBreak(path))
+        {
+            path = string.Empty;
+            return false;
+        }
+
         if (rawQuery.Length > 0)
         {
             string[] pairs = rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries);
@@ -176,6 +250,13 @@ public static class HttpRequestGuard
                 {
                     string key = Uri.UnescapeDataString(rawKey.Replace('+', ' '));
                     string val = Uri.UnescapeDataString(rawVal.Replace('+', ' '));
+                    if (HasControlOrLineBreak(key) || HasControlOrLineBreak(val))
+                    {
+                        path = string.Empty;
+                        query.Clear();
+                        return false;
+                    }
+
                     if (key.Length > 0)
                     {
                         query[key] = val;
@@ -313,13 +394,13 @@ public static class HttpRequestGuard
     }
 
     /// <summary>
-    /// Constant-time UTF-8 string comparison for secret tokens.
+    /// Constant-time UTF-8 string comparison for secret tokens without leaking token length.
     /// </summary>
     public static bool FixedTimeEquals(string a, string b)
     {
-        byte[] x = Encoding.UTF8.GetBytes(a);
-        byte[] y = Encoding.UTF8.GetBytes(b);
-        return CryptographicOperations.FixedTimeEquals(x, y);
+        byte[] hashA = SHA256.HashData(Encoding.UTF8.GetBytes(a));
+        byte[] hashB = SHA256.HashData(Encoding.UTF8.GetBytes(b));
+        return CryptographicOperations.FixedTimeEquals(hashA, hashB);
     }
 
     private static bool IsJsonMediaType(string contentType)
@@ -375,11 +456,16 @@ public static class HttpRequestGuard
         return true;
     }
 
-    private static bool HasControlOrLineBreak(string s)
+    private static bool HasControlOrLineBreak(string s, bool allowHorizontalTab = false)
     {
         foreach (char c in s)
         {
-            if (c == '\r' || c == '\n' || c == '\0')
+            if (c == '\t' && allowHorizontalTab)
+            {
+                continue;
+            }
+
+            if (c <= 0x1F || c == 0x7F)
             {
                 return true;
             }

@@ -30,6 +30,7 @@ public static class LispBridge
         internal readonly string Source = source;
         internal readonly TaskCompletionSource<object?> Completion =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal volatile CommandLineState? CommandLine;
     }
 
     private static readonly ConcurrentDictionary<string, PendingRequest> Requests = new();
@@ -56,6 +57,7 @@ public static class LispBridge
         string token = values[0].Value?.ToString() ?? string.Empty;
         if (Requests.TryGetValue(token, out PendingRequest? pending))
         {
+            pending.CommandLine = TryCaptureCallbackCommandState();
             try
             {
                 pending.Completion.TrySetResult(ConvertResult(values.Skip(1).ToArray()));
@@ -86,6 +88,7 @@ public static class LispBridge
 
         if (Requests.TryGetValue(token, out PendingRequest? pending))
         {
+            pending.CommandLine = TryCaptureCallbackCommandState();
             pending.Completion.TrySetException(new AcadGatewayException("lisp_error", message));
         }
 
@@ -139,8 +142,7 @@ public static class LispBridge
             throw new AcadGatewayException("bad_argument", $"Syntax error in '{normPath}': {syntaxError}");
         }
 
-        string escaped = EscapeLispString(normPath.Replace('\\', '/'));
-        LispEvalResult res = await EvalAsync($"(load {escaped})", timeoutMs, cancellationToken).ConfigureAwait(false);
+        LispEvalResult res = await EvalAsync(source, timeoutMs, cancellationToken).ConfigureAwait(false);
         return res with { FilePath = normPath };
     }
 
@@ -166,8 +168,10 @@ public static class LispBridge
         int clampedTimeout = GatewayProtocol.ClampLispTimeoutMs(timeoutMs);
         // Wrap in (progn ...) with trailing newline so line comments cannot swallow the closing paren.
         string wrappedSource = $"(progn\n{code}\n)";
+        long deadlineTick = Environment.TickCount64 + clampedTimeout;
 
-        bool acquired = await EvaluationGate.WaitAsync(TimeSpan.FromMilliseconds(clampedTimeout), cancellationToken)
+        long remainingGateMs = Math.Max(0L, deadlineTick - Environment.TickCount64);
+        bool acquired = await EvaluationGate.WaitAsync(TimeSpan.FromMilliseconds(remainingGateMs), cancellationToken)
             .ConfigureAwait(false);
         if (!acquired)
         {
@@ -180,13 +184,21 @@ public static class LispBridge
         var pending = new PendingRequest(wrappedSource);
         Requests[token] = pending;
         string documentName = string.Empty;
-        long deadlineTick = Environment.TickCount64 + clampedTimeout;
 
         try
         {
             for (int attempt = 0; ; attempt++)
             {
-                int remainingDispatchMs = Math.Max(250, (int)Math.Min(clampedTimeout, deadlineTick - Environment.TickCount64));
+                long remainingDispatchMs = deadlineTick - Environment.TickCount64;
+                if (remainingDispatchMs <= 0)
+                {
+                    throw new AcadGatewayException(
+                        "lisp_timeout",
+                        $"AutoLISP evaluation did not return within {clampedTimeout} ms.",
+                        "AutoCAD remained busy until the AutoLISP deadline expired.");
+                }
+
+                int dispatchTimeoutMs = (int)Math.Min(clampedTimeout, remainingDispatchMs);
                 try
                 {
                     await MainThread.InvokeAsync(() =>
@@ -198,7 +210,7 @@ public static class LispBridge
 
                         // Safe to prepend ^C^C only after quiescence is verified to clear unsubmitted prompt text.
                         doc.SendStringToExecute("\x03\x03" + BuildDispatchExpression(token), true, false, false);
-                    }, remainingDispatchMs, cancellationToken).ConfigureAwait(false);
+                    }, dispatchTimeoutMs, cancellationToken).ConfigureAwait(false);
                     break;
                 }
                 catch (AcadGatewayException ex) when (
@@ -211,19 +223,23 @@ public static class LispBridge
                 }
             }
 
-            int remainingEvalMs = Math.Max(250, (int)(deadlineTick - Environment.TickCount64));
+            long remainingEvalMs = deadlineTick - Environment.TickCount64;
             object? value;
             try
             {
+                if (remainingEvalMs <= 0)
+                {
+                    throw new TimeoutException();
+                }
+
                 value = await pending.Completion.Task
                     .WaitAsync(TimeSpan.FromMilliseconds(remainingEvalMs), cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
-                CommandLineState? leftover = await ReadCommandLineAsync().ConfigureAwait(false);
-                await TryCancelActiveCommandAsync().ConfigureAwait(false);
-                string hint = leftover?.CmdActive is int ca && (ca & 8) != 0
+                CommandLineState? leftover = await ReadAndCancelOnTimeoutAsync().ConfigureAwait(false);
+                string hint = leftover?.CmdActive is int ca && (ca & CommandLineState.DialogBit) != 0
                     ? "A modal dialog (for example SECURELOAD trust prompt or file dialog) is blocking AutoCAD."
                     : (leftover?.Hint ?? "A modal dialog or interactive prompt may still be open in AutoCAD.");
                 throw new AcadGatewayException(
@@ -233,11 +249,10 @@ public static class LispBridge
             }
             catch (AcadGatewayException ex) when (ex.Code == "lisp_error")
             {
-                CommandLineState? leftover = await ReadCommandLineAsync().ConfigureAwait(false);
-                throw new AcadGatewayException(ex.Code, ex.Message, leftover?.Hint);
+                throw new AcadGatewayException(ex.Code, ex.Message, pending.CommandLine?.Hint);
             }
 
-            CommandLineState? commandLine = await ReadCommandLineAsync().ConfigureAwait(false);
+            CommandLineState? commandLine = pending.CommandLine;
             double durationMs = Stopwatch.GetElapsedTime(startTick).TotalMilliseconds;
             return new LispEvalResult(value, documentName, commandLine, Math.Round(durationMs, 2));
         }
@@ -248,25 +263,7 @@ public static class LispBridge
         }
     }
 
-    private static string EscapeLispString(string value)
-    {
-        var sb = new StringBuilder(value.Length + 2);
-        sb.Append('"');
-        foreach (char c in value)
-        {
-            switch (c)
-            {
-                case '\\': sb.Append("\\\\"); break;
-                case '"': sb.Append("\\\""); break;
-                case '\n':
-                case '\r': sb.Append(' '); break;
-                default: sb.Append(c); break;
-            }
-        }
-
-        sb.Append('"');
-        return sb.ToString();
-    }
+    private static string EscapeLispString(string value) => LispSyntax.EscapeString(value);
 
     private static async Task TryCancelActiveCommandAsync()
     {
@@ -283,35 +280,55 @@ public static class LispBridge
         }
     }
 
-    private static async Task<CommandLineState?> ReadCommandLineAsync()
+    private static CommandLineState? TryCaptureCallbackCommandState()
     {
         try
         {
-            var (active, names) = await MainThread.InvokeAsync(Acad.ReadCommandState, CommandStateWaitMs)
-                .ConfigureAwait(false);
-            return CommandLineState.FromSystemVariables(active, names);
+            var (active, names) = Acad.ReadCommandState();
+            return CommandLineState.FromLispCallback(active, names);
+        }
+        catch (System.Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning("Failed to capture command-line state inside AutoLISP callback: {0}", ex.Message);
+            return null;
+        }
+    }
+
+    private static async Task<CommandLineState?> ReadAndCancelOnTimeoutAsync()
+    {
+        try
+        {
+            return await MainThread.InvokeAsync(() =>
+            {
+                var (active, names) = Acad.ReadCommandState();
+                CommandLineState? state = CommandLineState.FromSystemVariables(active, names);
+                try
+                {
+                    Acad.ActiveDocument.SendStringToExecute("\x03\x03", true, false, false);
+                }
+                catch (System.Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Best-effort AutoLISP timeout cancellation failed: {0}", ex.Message);
+                }
+
+                return state;
+            }, CommandStateWaitMs).ConfigureAwait(false);
         }
         catch (AcadGatewayException ex) when (ex.Code is "timeout" or "gateway_stopped")
         {
             return CommandLineState.NotRead(CommandStateWaitMs);
         }
+        catch (System.Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning("Best-effort AutoLISP timeout recovery failed: {0}", ex.Message);
+            return null;
+        }
     }
 
     private static string BuildDispatchExpression(string token) =>
-        "(progn (vl-load-com)" +
-        "((lambda (*error* _amcp_ce _amcp_v _amcp_ok)" +
-        "(setq _amcp_ce (getvar \"CMDECHO\"))" +
-        "(setvar \"CMDECHO\" 0)" +
-        $"(setq *error* (function (lambda (msg) (setvar \"CMDECHO\" _amcp_ce) (acad-mcp-err \"{token}\" (if msg (vl-princ-to-string msg) \"AutoLISP error\")) (princ))))" +
-        $"(setq _amcp_v (vl-catch-all-apply (function (lambda () (eval (read (acad-mcp-source \"{token}\")))))))" +
-        "(setvar \"CMDECHO\" _amcp_ce)" +
-        "(if (vl-catch-all-error-p _amcp_v)" +
-        $"(acad-mcp-err \"{token}\" (vl-catch-all-error-message _amcp_v))" +
-        "(progn " +
-        $"(setq _amcp_ok (vl-catch-all-apply (function (lambda () (acad-mcp-ok \"{token}\" _amcp_v)))))" +
-        "(if (vl-catch-all-error-p _amcp_ok)" +
-        $"(acad-mcp-ok \"{token}\" (vl-princ-to-string _amcp_v))))))" +
-        "*error* nil nil nil)(princ))\n";
+        LispSyntax.BuildDispatchExpression(
+            token,
+            SecurityPolicy.IsOptInEnabled(Environment.GetEnvironmentVariable("AUTOCAD_GATEWAY_ALLOW_LISP_COM")));
 
     private static object? ConvertResult(TypedValue[] values)
     {
@@ -321,13 +338,20 @@ public static class LispBridge
         }
 
         int index = 0;
-        return ConvertOne(values, ref index);
+        return ConvertOne(values, ref index, 0);
     }
 
     private static double? FiniteOrNull(double value) => double.IsFinite(value) ? value : null;
 
-    private static object? ConvertOne(TypedValue[] values, ref int index)
+    private static object? ConvertOne(TypedValue[] values, ref int index, int depth)
     {
+        if (depth > LispSyntax.MaxNestingDepth)
+        {
+            throw new AcadGatewayException(
+                "lisp_error",
+                $"AutoLISP result exceeds maximum list nesting depth of {LispSyntax.MaxNestingDepth}.");
+        }
+
         if (index >= values.Length)
         {
             return null;
@@ -347,7 +371,7 @@ public static class LispBridge
                         continue;
                     }
 
-                    list.Add(ConvertOne(values, ref index));
+                    list.Add(ConvertOne(values, ref index, depth + 1));
                 }
 
                 if (index < values.Length)
