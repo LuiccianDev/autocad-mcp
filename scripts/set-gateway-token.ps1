@@ -1,3 +1,29 @@
+<#
+.SYNOPSIS
+    Generates, applies, or clears AUTOCAD_GATEWAY_TOKEN without plaintext CLI arguments.
+.DESCRIPTION
+    Leaves AUTOCAD_GATEWAY_TOKEN unset by default on single-user workstations so
+    AutoCAD.Gateway auto-mints ephemeral 256-bit tokens in instances\{pid}.json.
+    Use -Prompt or -Token ([SecureString]) to supply a custom token safely, or -Clear
+    to remove AUTOCAD_GATEWAY_TOKEN from the current session (and HKCU\Environment with -Persist).
+.PARAMETER Token
+    Optional custom token supplied as a [SecureString] (never plaintext CLI string).
+.PARAMETER Prompt
+    Prompt interactively using Read-Host -AsSecureString.
+.PARAMETER Persist
+    Persist the configured (or cleared) token in HKCU\Environment.
+.PARAMETER Clear
+    Remove AUTOCAD_GATEWAY_TOKEN so auto-discovery reverts to ephemeral session tokens.
+.PARAMETER Reveal
+    Display the unmasked token value in the console output.
+.EXAMPLE
+    .\scripts\set-gateway-token.ps1
+.EXAMPLE
+    .\scripts\set-gateway-token.ps1 -Prompt -Persist
+.EXAMPLE
+    .\scripts\set-gateway-token.ps1 -Clear -Persist
+#>
+
 [CmdletBinding()]
 param(
     [SecureString]$Token,
@@ -6,33 +32,49 @@ param(
 
     [switch]$Persist,
 
+    [switch]$Clear,
+
     [switch]$Reveal
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$plainToken = $null
-$bstr = [IntPtr]::Zero
+Import-Module (Join-Path $PSScriptRoot "lib\ScriptCommon.psm1") -Force
 
+if ($Clear) {
+    Remove-Item -Path "Env:\AUTOCAD_GATEWAY_TOKEN" -ErrorAction SilentlyContinue
+    if ($Persist) {
+        [System.Environment]::SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", $null, [System.EnvironmentVariableTarget]::User)
+    }
+    $clearScope = if ($Persist) {
+        "Current session + Windows User Env Var (HKCU\Environment)"
+    } else {
+        "Current PowerShell session only (pass -Persist to clear HKCU\Environment)"
+    }
+    Write-Host "[OK] AUTOCAD_GATEWAY_TOKEN cleared ($clearScope)." -ForegroundColor Green
+    Write-Host "AutoCAD.Gateway will auto-mint ephemeral per-session tokens on next start." -ForegroundColor Gray
+    exit 0
+}
+
+$plainToken = $null
 try {
     if ($null -eq $Token -and $Prompt) {
-        $Token = Read-Host -Prompt "Enter AutoCAD Gateway token" -AsSecureString
+        $Token = Read-Host -Prompt "Enter AutoCAD Gateway token (min 16 printable ASCII chars)" -AsSecureString
     }
 
     if ($null -ne $Token -and $Token.Length -gt 0) {
-        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Token)
-        $plainToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim()
+        $plainToken = ConvertFrom-SecureToken -SecureToken $Token
         Write-Host ""
         Write-Host "[+] Applying user-supplied SecureString token..." -ForegroundColor Cyan
     } else {
-        $plainToken = "luiccian-" + [System.Security.Cryptography.RandomNumberGenerator]::GetHexString(64, $true)
+        $plainToken = New-CryptographicToken
         Write-Host ""
         Write-Host "[+] Generated new cryptographically random token (256-bit)..." -ForegroundColor Cyan
     }
 
-    if ([string]::IsNullOrWhiteSpace($plainToken) -or $plainToken.Length -lt 16) {
-        throw "Gateway token must be at least 16 characters long."
+    if (-not (Test-ValidGatewayToken -Token $plainToken -MinLength 16)) {
+        throw "Gateway token must be at least 16 printable ASCII characters (0x21-0x7E) without whitespace or control characters."
     }
 
     # Always set for the current process; only persist to HKCU\Environment when -Persist is explicitly requested.
@@ -41,18 +83,9 @@ try {
         [System.Environment]::SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", $plainToken, [System.EnvironmentVariableTarget]::User)
     }
 
-    $masked = if ($Reveal) {
-        $plainToken
-    } elseif ($plainToken.Length -le 12) {
-        "***"
-    } else {
-        $plainToken.Substring(0, 8) + "..." + $plainToken.Substring($plainToken.Length - 4)
-    }
+    $masked = Format-MaskedToken -Token $plainToken -Reveal:$Reveal
 }
 finally {
-    if ($bstr -ne [IntPtr]::Zero) {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
     $plainToken = $null
 }
 
@@ -70,6 +103,5 @@ Write-Host "Configured Token     : $masked (pass -Reveal to display full value)"
 Write-Host ""
 Write-Host "Note: Leaving AUTOCAD_GATEWAY_TOKEN unset is recommended on single-user" -ForegroundColor Gray
 Write-Host "workstations so AutoCAD.Gateway auto-mints ephemeral per-session tokens." -ForegroundColor Gray
-Write-Host "To supply a custom token without shell history exposure, pass -Prompt or" -ForegroundColor Gray
-Write-Host "use a [SecureString] via -Token." -ForegroundColor Gray
+Write-Host "Use -Clear to unset, or -Prompt / [SecureString] -Token for custom values." -ForegroundColor Gray
 Write-Host ""
