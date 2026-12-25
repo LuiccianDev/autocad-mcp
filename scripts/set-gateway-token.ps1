@@ -45,7 +45,8 @@ Import-Module (Join-Path $PSScriptRoot "lib\ScriptCommon.psm1") -Force
 if ($Clear) {
     Remove-Item -Path "Env:\AUTOCAD_GATEWAY_TOKEN" -ErrorAction SilentlyContinue
     if ($Persist) {
-        [System.Environment]::SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", $null, [System.EnvironmentVariableTarget]::User)
+        # PowerShell coerces $null to "" for string parameters; [NullString]::Value deletes the HKCU entry.
+        [System.Environment]::SetEnvironmentVariable("AUTOCAD_GATEWAY_TOKEN", [NullString]::Value, [System.EnvironmentVariableTarget]::User)
     }
     $clearScope = if ($Persist) {
         "Current session + Windows User Env Var (HKCU\Environment)"
